@@ -57,11 +57,11 @@ def filter_basic_criteria(df: pd.DataFrame,
         logger.info(f"  价格{MIN_PRICE}-{MAX_PRICE}: {before} → {len(df)}")
 
     # 3) 换手率筛选
-    if 'turnover' in df.columns and 'market_cap' in df.columns:
+    if 'float_cap' in df.columns:
         # 计算换手率
         df['turnover_pct'] = np.where(
-            df['market_cap'] > 0,
-            df['turnover'] / df['market_cap'] * 100,
+            df['float_cap'] > 0,
+            df['volume']*df['close'] / df['float_cap'] * 100,
             0
         )
     if 'turnover_pct' in df.columns:

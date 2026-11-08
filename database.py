@@ -136,7 +136,8 @@ def fetch_stock_data(engine, target_date: str) -> pd.DataFrame:
                 volume::numeric AS volume,
                 turnover::numeric AS turnover,
                 market_cap::numeric AS market_cap,
-                pct_change::numeric AS pct_change
+                pct_change::numeric AS pct_change,
+                float_cap::numeric AS float_cap
             FROM daily_price
             WHERE date = '{target_date}'
         """
@@ -163,7 +164,8 @@ def fetch_stock_data(engine, target_date: str) -> pd.DataFrame:
                     volume::numeric AS volume,
                     turnover::numeric AS turnover,
                     market_cap::numeric AS market_cap,
-                    pct_change::numeric AS pct_change
+                    pct_change::numeric AS pct_change,
+                    float_cap::numeric AS float_cap
                 FROM daily_price
                 WHERE date = '{target_date}'
             """
