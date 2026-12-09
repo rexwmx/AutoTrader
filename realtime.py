@@ -539,6 +539,8 @@ class RealtimeDataRecorder:
                                     open=float(bar.open), high=float(bar.high),
                                     low=float(bar.low), close=float(bar.close),
                                     volume=int(bar.volume or 0),
+                                    # 宝典4：PEAK/平仓线以当日 Open 为基准
+                                    day_open=float(day_open or 0.0),
                                 )
                                 asyncio.create_task(self._safe_on_bar(symbol, bar_obj))
                             except RuntimeError as e:

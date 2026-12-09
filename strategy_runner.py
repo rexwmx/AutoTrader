@@ -70,6 +70,12 @@ class StrategyRunner:
         # 当日开盘时间（美东 aware，整分钟）：开盘前两分钟的窗口 bar（第一分钟 bar 的
         # dt=开盘时刻，早于开盘+20s 的建仓时刻）需放行建仓前门控，供开盘特殊策略评估
         self.open_time = open_time
+        # 宝典4：把当日 Open 注入策略（PEAK/平仓线以 Open 为基准；1-3 需要第一分钟判定）
+        if hasattr(self.strategy, 'set_open_time'):
+            try:
+                self.strategy.set_open_time(open_time)
+            except Exception as e:
+                self.logger.warning(f"⚠️ 向策略注入开盘时间失败: {e}")
 
         # 让路开关：强制平仓窗口内/结束后不再触发运行时信号
         self.active = False
@@ -399,10 +405,13 @@ class StrategyRunner:
         # ---------------- 快速阶段（受限流） ----------------
         async with self._eval_sem:
             # 建仓前的历史 bar 直接跳过（不拉持仓，省 TWS 请求）
-            # 例外：开盘前两分钟窗口内的 bar —— 第一分钟 bar 的 dt（=开盘时刻）天然早于
-            # 开盘+20s 的建仓时刻，若按旧门控会被丢弃，而开盘特殊策略恰恰需要这第一分钟数据
+            # 【宝典4】门控改为“bar 收盘时刻 <= 建仓时刻”才跳过：
+            # 09:30 这根 bar 的 dt 早于开盘后 ~20-30s 的建仓，但它收盘于 09:31，
+            # 包含了建仓后的行情，必须让策略看到（1-3 第一分钟规则依赖它）。
+            # 例外：开盘前两分钟窗口内的 bar —— 旧注释保留，供 OpenWindowStrategy。
             et = self.entry_times.get(bar.symbol)
-            if et is None or bar.dt <= et:
+            bar_end = bar.dt + datetime.timedelta(seconds=60)
+            if et is None or bar_end <= et:
                 if self._in_open_window(bar):
                     self.logger.debug(
                         f"🪟 [{bar.symbol}] bar dt={bar.dt.strftime('%H:%M:%S')} 落在开盘前两分钟窗口"

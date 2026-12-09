@@ -17,6 +17,9 @@ class Bar:
 
     注意：dt 是美东时区的 aware datetime（与 hedge.py 里建仓成交时间一致），
     便于跨模块比较而不会有时区陷阱。
+
+    day_open：当日正式开盘价（09:30 第一根 bar 的 open）。宝典4 的 PEAK/平仓线
+    以当日 Open 为基准；realtime 会填入，取不到时策略退回该腿建仓均价。
     """
     symbol: str
     dt: datetime
@@ -25,6 +28,7 @@ class Bar:
     low: float
     close: float
     volume: int
+    day_open: float = 0.0
 
 
 @dataclass(frozen=True)

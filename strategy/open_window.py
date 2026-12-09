@@ -112,6 +112,15 @@ class OpenWindowStrategy(BaseStrategy):
         self.states: dict = {}
         self.logger = get_logger()
 
+    def set_open_time(self, open_time: Optional[datetime]) -> None:
+        """由 StrategyRunner 注入开盘时间；同时透传给 inner（宝典4 的 1-3 需要）。"""
+        self.open_time = open_time
+        if hasattr(self.inner, 'set_open_time'):
+            try:
+                self.inner.set_open_time(open_time)
+            except Exception as e:
+                self.logger.warning(f"⚠️ 向 inner 策略注入开盘时间失败: {e}")
+
     # ------------------------------------------------------------------
     # 生命周期（透传给原策略 + 自身失败回滚）
     # ------------------------------------------------------------------

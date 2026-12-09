@@ -101,15 +101,16 @@ def main():
         if not ok:
             failures.append(name)
 
-    # ---- T0: 查表函数 sanity ----
-    ok0 = (get_close_pct(0.5) == -1.0 and get_close_pct(2.0) == 1.0
-           and abs(get_close_pct(5.0) - 2.5) < 1e-9
-           and abs(get_close_pct(50.0) - 12.5) < 1e-9
-           and abs(get_close_pct(120.0) - 12.0) < 1e-9)
+    # ---- T0: 查表函数 sanity（宝典4 1-1 表：1↓ / 20% / 1/3 / 2% 回撤）----
+    ok0 = (get_close_pct(0.5) == -1.0
+           and abs(get_close_pct(2.0) - 1.6) < 1e-9
+           and abs(get_close_pct(5.0) - 5.0 * 2 / 3) < 1e-9
+           and abs(get_close_pct(50.0) - 48.0) < 1e-9
+           and abs(get_close_pct(120.0) - 118.0) < 1e-9)
     check('T0 get_close_pct 查表行为符合预期', ok0)
 
     # ---- S1: 做空腿触发（buy 平空）----
-    # 建仓100，最低98（峰值跌2% → 保留1%），平仓线 100*(1-0.02+0.01)=99.0，反弹至99.2触发
+    # 建仓100，最低98（-PEAK 2% → 宝典4 平仓线 100*(1-0.02*0.8)=98.4）；反弹至 99.2 触发
     s = DynamicTPStrategy()
     s.on_entry('AAA', 'account1', 100.0, 10, T0)
     sigs = run_bars(s, 'AAA', PositionView('AAA', -10, 100.0, 0, 0.0), [98.0, 98.0, 98.5, 99.2], T0)
@@ -118,10 +119,12 @@ def main():
           and sigs[0].volume == 10 and sigs[0].open_action == 'sell', len(sigs))
 
     # ---- S2: 做多腿触发（sell 平多）----
-    # 建仓100，最高103（峰值涨3% → 保留1.5%），平仓线 101.5，回落至101.0触发
+    # 建仓100，最高103（PEAK 3% → (2,3] 档平仓线 2.4%=102.4）；
+    # 第三根先收在 102.6（不触线），第四根 101.9 且 1↓ → 平仓（避开首根一阶过界的 1-4 带）
     s = DynamicTPStrategy()
     s.on_entry('BBB', 'account2', 100.0, 20, T0)
-    sigs = run_bars(s, 'BBB', PositionView('BBB', 0, 0.0, 20, 100.0), [101.0, 103.0, 102.0, 101.0], T0)
+    sigs = run_bars(s, 'BBB', PositionView('BBB', 0, 0.0, 20, 100.0),
+                    [101.0, 103.0, 102.6, 101.9], T0)
     check('S2 做多腿触发（sell 平 buy，20股）',
           len(sigs) == 1 and sigs[0].side == 'sell' and sigs[0].account == 'account2'
           and sigs[0].volume == 20 and sigs[0].open_action == 'buy', len(sigs))
@@ -134,11 +137,11 @@ def main():
     sigs += run_bars(s, 'DDD', PositionView('DDD', 0, 0.0, 10, 100.0), [100.5, 100.4, 100.2], T0)
     check('S3 峰值<1% 均不触发', sigs == [])
 
-    # ---- S4: 有峰值但未回到平仓线 → 不触发 ----
+    # ---- S4: 有峰值但首根过线 → 1-4 建带，不立即平 ----
     s = DynamicTPStrategy()
     s.on_entry('EEE', 'account1', 100.0, 10, T0)
     sigs = run_bars(s, 'EEE', PositionView('EEE', -10, 100.0, 0, 0.0), [98.0, 98.5], T0)
-    check('S4 未到平仓线不触发（98.5 < 线99.0）', sigs == [])
+    check('S4 首根过线进入 1-4 带，不立即触发', sigs == [])
 
     # ---- S5: 同一腿只触发一次（防重复平仓）----
     s = DynamicTPStrategy()
@@ -148,10 +151,12 @@ def main():
           len(sigs) == 1 and sigs[0].side == 'buy' and sigs[0].volume == 10, len(sigs))
 
     # ---- S6: 两腿独立 → 做空触发不影响做多腿 ----
+    # 做空腿：98 为 -PEAK 2%（线 98.4）；99.2 首根过线 → 1-4 带；回带 98.3 后再 1↑ 至 98.35 平仓
     s = DynamicTPStrategy()
     s.on_entry('GGG', 'account1', 100.0, 10, T0)
     s.on_entry('GGG', 'account2', 100.0, 10, T0)
-    sigs = run_bars(s, 'GGG', PositionView('GGG', -10, 100.0, 10, 100.0), [98.0, 99.2], T0)
+    sigs = run_bars(s, 'GGG', PositionView('GGG', -10, 100.0, 10, 100.0),
+                    [98.0, 99.2, 98.3, 98.35], T0)
     check('S6 两腿独立（仅做空腿触发）',
           len(sigs) == 1 and sigs[0].side == 'buy' and sigs[0].volume == 10, len(sigs))
 
@@ -203,6 +208,8 @@ def main():
         strat_ok = strat.states['AAA'].entry_time.tzinfo is not None
         await r.on_bar(bar_of('AAA', EST.localize(T0 + timedelta(minutes=1)), 98.0))
         await r.on_bar(bar_of('AAA', EST.localize(T0 + timedelta(minutes=5)), 99.2))
+        await r.on_bar(bar_of('AAA', EST.localize(T0 + timedelta(minutes=9)), 98.3))
+        await r.on_bar(bar_of('AAA', EST.localize(T0 + timedelta(minutes=13)), 98.35))
         c = fcm.calls[0] if fcm.calls else {}
         results['R1'] = (aware_ok and strat_ok and len(fcm.calls) == 1
                          and c.get('account') == 'D1' and c.get('action') == 'buy'
@@ -228,15 +235,20 @@ def main():
         results['R3'] = (calls3['n'] == 0 and fcm3.calls == [])
 
         # ---- R4: 执行失败 → runner 回传结果 → 去重标记回滚 → 再次触发 ----
+        # 用 1-2-1 形态（与峰值/平仓带无关），保证失败后下一根同形态 bar 能再次触发
         strat4 = DynamicTPStrategy()
         r4, fcm4, _ = build_runner(strategy=strat4,
-                                   snap1={'DDD4': {'position': -10, 'avgCost': 100.0}})
+                                   snap2={'DDD4': {'position': 10, 'avgCost': 100.0}})
         fcm4.result = False   # 模拟平仓执行失败
-        r4.on_entry('DDD4', 'account1', 100.0, 10, FILL_NAIVE)
-        await r4.on_bar(bar_of('DDD4', EST.localize(T0 + timedelta(minutes=1)), 98.0))
-        await r4.on_bar(bar_of('DDD4', EST.localize(T0 + timedelta(minutes=5)), 99.2))
-        rolled = 'DDD4' not in strat4.closed_acc1
-        await r4.on_bar(bar_of('DDD4', EST.localize(T0 + timedelta(minutes=9)), 99.6))
+        r4.on_entry('DDD4', 'account2', 100.0, 10, FILL_NAIVE)
+
+        def rule_bar(minute: int) -> Bar:
+            return Bar('DDD4', EST.localize(T0 + timedelta(minutes=minute)),
+                       100.0, 101.5, 99.9, 100.8, 1000)
+
+        await r4.on_bar(rule_bar(1))
+        await r4.on_bar(rule_bar(5))
+        rolled = 'DDD4' not in strat4.closed_acc2
         results['R4'] = (rolled and len(fcm4.calls) == 2)
 
         # ---- R5: 展示字段经 runner 透传（realtime 拉取路径）----

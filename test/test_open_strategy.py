@@ -26,6 +26,7 @@ import pytz
 
 import strategy_runner as SR
 from strategy import DynamicTPStrategy, OpenWindowStrategy, Bar, PositionView
+from strategy.base import BaseStrategy, CloseSignal
 from strategy.open_window import UNSET
 from strategy_runner import StrategyRunner
 
@@ -62,9 +63,53 @@ POS_BOTH = PositionView('X', -10, 100.0, 10, 100.0)
 POS_NONE = PositionView('X', 0, 0.0, 0, 0.0)
 
 
+class FakeInner(BaseStrategy):
+    """测试用内层策略：只在窗口外（bar3 及以后）发一次同腿平仓信号。
+
+    本测试文件验证 OpenWindowStrategy 的窗口逻辑，不应被 DynamicTPStrategy
+    的 1-1/1-4 细节耦合；用确定性的 FakeInner 隔离。
+    """
+
+    def __init__(self):
+        self.closed_acc1 = set()
+        self.closed_acc2 = set()
+
+    def on_entry(self, symbol, account, price, volume, dt):
+        pass
+
+    def on_bar(self, bar, pos):
+        if bar.dt < O3:
+            return []
+        out = []
+        if pos.acc2_pos > 0 and bar.symbol not in self.closed_acc2:
+            self.closed_acc2.add(bar.symbol)
+            out.append(CloseSignal(
+                symbol=bar.symbol, account='account2', side='sell',
+                volume=int(pos.acc2_pos), open_action='buy',
+                reason='fake-inner 窗口后接管', strategy='fake'))
+        if pos.acc1_pos < 0 and bar.symbol not in self.closed_acc1:
+            self.closed_acc1.add(bar.symbol)
+            out.append(CloseSignal(
+                symbol=bar.symbol, account='account1', side='buy',
+                volume=abs(int(pos.acc1_pos)), open_action='sell',
+                reason='fake-inner 窗口后接管', strategy='fake'))
+        return out
+
+    def on_execution_result(self, signal, success):
+        if success:
+            return
+        if signal.account == 'account2':
+            self.closed_acc2.discard(signal.symbol)
+        else:
+            self.closed_acc1.discard(signal.symbol)
+
+    def get_display_state(self, symbol):
+        return {}
+
+
 def mk(open_time=O1):
     """新建（外壳, 内层原策略）"""
-    inner = DynamicTPStrategy()
+    inner = FakeInner()
     return OpenWindowStrategy(inner, open_time=open_time), inner
 
 
@@ -97,7 +142,7 @@ class FakeCloseManager:
 
 
 def build_runner(snap1=None, snap2=None, open_time=O1):
-    inner = DynamicTPStrategy()
+    inner = FakeInner()
     strategy = OpenWindowStrategy(inner, open_time=open_time)
     fcm = FakeCloseManager()
     runner = StrategyRunner(
