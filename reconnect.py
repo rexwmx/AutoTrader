@@ -31,7 +31,7 @@ import time
 
 from logger import get_logger
 
-# ==================== 重连策略参数 ====================
+# 重连策略参数
 LOOP_TICK_SECONDS = 5                 # 主循环步长（断线检测粒度）
 FIRST_ATTEMPT_GRACE_SECONDS = 5       # 首次断线确认后，给 TWS 的回程时间，再拨第一次
 BASE_DELAY_SECONDS = 15               # 失败重试基础间隔
@@ -148,17 +148,16 @@ class IBReconnector:
                 conn = self._connected()
                 if conn is True:
                     if self._down_notified:
-                        # 已恢复（我们重连成功或外部自愈）→ 重置退避状态
+                        # 已恢复（重连成功或外部自愈）→ 重置退避状态
                         self._down_notified = False
                         self._attempt = 0
                         self._next_attempt_at = 0.0
                     continue
 
-                # conn is False 或 None（未知也按断线处理：拨号是唯一的补救动作，
-                # 且仅在 isConnected() 非 True 时拨号 → 不会打到"明明还连着"的 TWS 脸上）
+                # conn 为 False/None 均按断线处理；仅 isConnected() 非 True 时拨号，避免误拨正常连接
                 if not self._down_notified:
                     self._mark_down(conn)
-                    continue  # 宽限期内不动作，宽限到期后下一轮 tick 起拨号
+                    continue  # 宽限期内不动作，到期后下一 tick 拨号
 
                 if time.monotonic() < self._next_attempt_at:
                     continue
@@ -224,9 +223,7 @@ class IBReconnector:
                 f"❌ {self.name}: 重连后回调异常（同步流程可能被中断）: {e}", exc_info=True)
 
 
-# ----------------------------------------------------------------------
 # 重连后状态同步（显式审计 + 恢复编排）
-# ----------------------------------------------------------------------
 async def sync_after_reconnect(ib, name: str) -> None:
     """重连成功后的状态同步与恢复（2026-09-28 审查建议的顺序）。
 

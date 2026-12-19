@@ -41,7 +41,7 @@ from constants import ACCOUNT_EVENT_COLUMNS, ACCOUNT_SUMMARY_COLUMNS
 from config import ACCOUNT1_DIR, ACCOUNT2_DIR, SELL_SUMMARY_FILE, BUY_SUMMARY_FILE
 from logger import get_logger
 
-# ==================== 事件类型分组 ====================
+# 事件类型分组
 OPEN_TYPES = ('OPEN', 'ADD')
 CLOSE_TYPES = ('REDUCE', 'CLOSE', 'FORCE_CLOSE', 'RECONCILE')
 
@@ -245,9 +245,7 @@ class TradeStore:
         self.rebuild_summary(account)
         return lot_id
 
-    # ------------------------------------------------------------------
-    # 差额幂等补记（P0 地基：账本完整性统一口径）
-    # ------------------------------------------------------------------
+    # 差额幂等补记（账本完整性统一口径）
     def ensure_cover(self, account: str, symbol: str, target_vol: int,
                      price: float, exchange: str = '', industry: str = '',
                      event_datetime=None, strategy: str = 'reconcile',
@@ -541,8 +539,7 @@ class TradeStore:
         else:
             status = 'open'
 
-        # 【2026-10 新增】开仓均价 / 平仓均价（按股数加权，与同文件 open_fund/close_fund 自洽：
-        # open_fund ≈ open_vol × open_price）。无成交方向留空（避免 NaN）。
+        # 开/平仓均价按股数加权（与 open_fund/close_fund 自洽）；无成交方向留空（避免 NaN）
         open_price = round(open_fund / open_vol, 4) if open_vol > 0 else ''
         close_price = round(close_fund / close_vol, 4) if close_vol > 0 else ''
 

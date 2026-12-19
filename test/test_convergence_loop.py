@@ -227,7 +227,7 @@ async def scenario_c2():
     res = await P.reconcile_positions(ib1, ib2, 'D1', 'D2', trade_store=store)
 
     ok = (
-        len(CALLS['buy']) == 1                      # 只买一次（不再双买）
+        len(CALLS['buy']) == 1
         and CALLS['buy'][0] == (ib2, 'X', 6)
         and CALLS['cancel'] == 0                    # filled 早到 → 撤单动作可省
         and CALLS['sell'] == []

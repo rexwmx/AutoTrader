@@ -165,7 +165,7 @@ def main():
     s.on_entry('RRR', 'account1', 100.0, 10, T0)
     pos = PositionView('RRR', -10, 100.0, 0, 0.0)
     sigs = run_bars(s, 'RRR', pos, [98.0, 98.0, 99.2], T0)
-    s.on_execution_result(sigs[0], success=False)   # 模拟执行失败
+    s.on_execution_result(sigs[0], success=False)
     rolled = 'RRR' not in s.closed_acc1
     again = s.on_bar(bar_of('RRR', T0 + timedelta(minutes=10), 99.6), pos)
     check('S7 执行失败回滚去重标记，下一根bar重新触发', rolled and len(again) == 1,
@@ -239,7 +239,7 @@ def main():
         strat4 = DynamicTPStrategy()
         r4, fcm4, _ = build_runner(strategy=strat4,
                                    snap2={'DDD4': {'position': 10, 'avgCost': 100.0}})
-        fcm4.result = False   # 模拟平仓执行失败
+        fcm4.result = False
         r4.on_entry('DDD4', 'account2', 100.0, 10, FILL_NAIVE)
 
         def rule_bar(minute: int) -> Bar:

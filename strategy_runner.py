@@ -67,10 +67,10 @@ class StrategyRunner:
         self.buy_csv_path = buy_csv_path
         self.close_manager = close_manager
         self.logger = get_logger()
-        # 当日开盘时间（美东 aware，整分钟）：开盘前两分钟的窗口 bar（第一分钟 bar 的
-        # dt=开盘时刻，早于开盘+20s 的建仓时刻）需放行建仓前门控，供开盘特殊策略评估
+        # 当日开盘时间（美东 aware，整分钟）：开盘窗口 [open, open+2min) 内的 bar
+        # 需放行建仓前门控（第一分钟 bar 的 dt=开盘时刻，早于建仓时刻），供开盘特殊策略评估
         self.open_time = open_time
-        # 宝典4：把当日 Open 注入策略（PEAK/平仓线以 Open 为基准；1-3 需要第一分钟判定）
+        # 把当日 Open 注入策略（PEAK/平仓线以 Open 为基准；1-3 需要第一分钟判定）
         if hasattr(self.strategy, 'set_open_time'):
             try:
                 self.strategy.set_open_time(open_time)
@@ -80,34 +80,28 @@ class StrategyRunner:
         # 让路开关：强制平仓窗口内/结束后不再触发运行时信号
         self.active = False
         self.activate_at: Optional[datetime.datetime] = None
-        # 【R5 标的级调平暂停】取代旧的全局 bool 开关。
-        # 每轮调平只把"本轮实际在调的标的"加入该集合；集合之外的标的 bar 照常评估执行。
-        # 被暂停标的：信号不丢弃，先排队，本轮解除暂停时重放（走既有 dispatch 失败/回滚语义）。
+        # 标的级调平暂停：每轮调平只暂停本轮实际在调的标的，集合之外的标的 bar 照常评估执行；
+        # 被暂停标的的信号不丢弃，先排队，解除暂停时重放（走既有 dispatch 失败/回滚语义）。
         self._paused_symbols: set = set()
         self._paused_pending: list = []   # [(CloseSignal, PositionView), ...]
         # 每只标的的最早建仓时间（用于跳过建仓前的历史 bar），统一为美东 aware
         self.entry_times: dict = {}
 
-        # 【2026-09-27 修复：开盘第一根 bar 永久丢失】
-        # bar 事件是一次性消费（realtime 每个 bar 下标只处理一次，后续 tick 不再触发），
-        # 旧代码在 `now < activate_at` 时直接 return —— 开盘第一/二根 bar 若在该时刻前
-        # 到达（确认时点 ~09:30:20 与激活时刻 ~09:31:00 之间，账户2收敛尚未结束、
-        # TWS 历史回放先落地），就被永久跳过，开盘窗口特殊策略的 bar1 判定永远不成立。
-        # 现在：激活前到达的 bar 进入等待队列，激活到点后立即按序补评估（不丢弃）。
+        # 激活前到达的 bar 不丢弃：bar 事件是一次性消费（realtime 每个 bar 下标只处理一次），
+        # 若直接跳过，开盘窗口特殊策略的 bar1 判定将永远不成立；
+        # 因此先入等待队列，激活到点后立即按序补评估。
         self._early_bars: list = []
         self._bar_lock = asyncio.Lock()
         self._early_flush_scheduled = False
-        # 激活后的一次性补评估（early-bars 队列）是否已完成；
-        # 仅用于过渡阶段的全局独占判定，稳态路径不再依赖它。
-        # 默认 False（未激活过）：无论 activate_at 经 start() 设置还是外部直接赋值，
+        # 激活后的一次性补评估（early-bars 队列）是否已完成；仅用于过渡阶段的全局独占判定。
+        # 默认 False：无论 activate_at 由 start() 设置还是外部直接赋值，
         # 激活后的首次评估/定时冲刷都保证先补队列（activate_at 为 None 时补空队列，无副作用）
         self._activation_done: bool = False
 
-        # ==================== 稳态并发结构（2026-10-19） ====================
+        # ==================== 稳态并发结构 ====================
         # 每标的严格 FIFO 门链：symbol -> 当前队尾任务的 asyncio.Event。
-        # 不用 asyncio.Lock：其等待队列是 LIFO（release 时 pop 最新等待者），
-        # 多任务争抢时后到的同标的 bar 可能先执行，破坏策略时序；
-        # Event 链保证 T2 必然在 T1（先入队者）完成之后才启动。
+        # 不用 asyncio.Lock：其等待队列是 LIFO，多任务争抢时后到的同标的 bar 可能先执行而破坏策略时序；
+        # Event 链保证后入队任务在先入队者完成之后才启动。
         self._symbol_gate: dict = {}
         # 快速阶段（拉快照+策略决策）并发上限；下单等待阶段不占名额
         self._eval_sem = asyncio.Semaphore(max(1, int(max_concurrent_evals)))
@@ -344,7 +338,7 @@ class StrategyRunner:
                 await self._drain_early_bars()
 
     # ------------------------------------------------------------------
-    # 稳态并发原语（2026-10-19）
+    # 稳态并发原语
     # ------------------------------------------------------------------
     async def _with_symbol_gate(self, symbol: str, coro) -> None:
         """同一标的的异步任务严格 FIFO 串行执行（跨标的并发）。
@@ -398,17 +392,15 @@ class StrategyRunner:
           只由同标的门链保证该标的下一根 bar 排队等待、不同标的照常并发。
         调用方：稳态经 _eval_symbol（持标的门）；过渡排空在 _bar_lock 全局独占下调用。
         """
-        # 【R5 标的级暂停】不再整根跳过 bar（旧逻辑会把开盘窗口 bar1 的判定整根丢弃）；
-        # 暂停只作用于"信号执行"：被暂停标的照常评估（策略状态/极值正常更新），
-        # 信号排队、本轮解除暂停时重放。见 _queue_paused_signals / replay_paused_signals。
+        # 标的级暂停只作用于"信号执行"：被暂停标的照常评估（策略状态/极值正常更新），
+        # 信号排队、解除暂停时重放。见 _queue_paused_signals / replay_paused_signals。
 
         # ---------------- 快速阶段（受限流） ----------------
         async with self._eval_sem:
-            # 建仓前的历史 bar 直接跳过（不拉持仓，省 TWS 请求）
-            # 【宝典4】门控改为“bar 收盘时刻 <= 建仓时刻”才跳过：
-            # 09:30 这根 bar 的 dt 早于开盘后 ~20-30s 的建仓，但它收盘于 09:31，
-            # 包含了建仓后的行情，必须让策略看到（1-3 第一分钟规则依赖它）。
-            # 例外：开盘前两分钟窗口内的 bar —— 旧注释保留，供 OpenWindowStrategy。
+            # 建仓前的历史 bar 直接跳过（不拉持仓，省 TWS 请求）。
+            # 门控按"bar 收盘时刻 <= 建仓时刻"判断：09:30 的 bar 虽在建仓前开始，
+            # 但收盘于 09:31、包含建仓后的行情，必须让策略看到（1-3 第一分钟规则依赖它）。
+            # 例外：开盘窗口 [open, open+2min) 内的 bar 放行，供 OpenWindowStrategy 评估。
             et = self.entry_times.get(bar.symbol)
             bar_end = bar.dt + datetime.timedelta(seconds=60)
             if et is None or bar_end <= et:
@@ -436,7 +428,7 @@ class StrategyRunner:
                 acc2_pos=int(p2['position']), acc2_avg_cost=float(p2['avgCost']),
             )
 
-            # 2. 问策略：现在该做什么？
+            # 2. 策略决策
             try:
                 signals = self.strategy.on_bar(bar, pos)
             except Exception as e:
@@ -446,7 +438,7 @@ class StrategyRunner:
             if not signals:
                 return
 
-            # 【R5】本标的正在调平 → 信号排队，轮末 replay_paused_signals 重放
+            # 本标的正在调平 → 信号排队，轮末 replay_paused_signals 重放
             if bar.symbol in self._paused_symbols:
                 self._queue_paused_signals(signals, pos)
                 return

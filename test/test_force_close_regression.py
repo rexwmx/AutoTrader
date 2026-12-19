@@ -281,9 +281,7 @@ async def main():
         failures.append('F3c')
 
     # F3d: sell 腿（平多），重试前仓位已归零 → 必须停止补单
-    # 9.8 ASAN 事故镜像：旧代码 (close_action=='buy')==(live<0) 在 sell 腿 live==0 时
-    # False==False→True，误判"仍持仓"而对 0 仓盲目补卖 114 股 → 120秒超时失败。
-    # （F3b 只覆盖了 buy 腿 —— 恰是表达式正确的一侧，故旧代码漏测了 sell 腿）
+    # F3b 只覆盖 buy 腿（表达式正确的一侧），sell 腿需单独验证
     buy_csv_f3d = make_csv('buy_f3d.csv', [
         {'code': 'AAA', 'action': 'buy', 'entry_price': 100.0, 'vol': 1000}
     ])
@@ -337,7 +335,7 @@ async def main():
 
     C.get_positions_strict = strict_seq
     flat = await m.force_close_until_flat(timeout_minutes=10)
-    # 说明：is_runtime_close_active 已随策略剥离移除（让路改由 StrategyRunner.active 承担），
+    # is_runtime_close_active 已移除（让路由 StrategyRunner.active 承担），
     # 此处只断言执行层的 force_close_active 复位。
     ok4 = (flat is True and close_log == [('D1', 'AAA', -1000)]
            and m.force_close_active is False)
@@ -397,7 +395,7 @@ async def main():
     ])
     m = build_manager(sell_csv, TMP / 'buy_f6a.csv')
     # 注意：side 必须用 TWS 真实协议值 'BOT'/'SLD'（官方文档: BOT for bought, SLD for sold），
-    # 9.8 ASAN 事故的补写正是用 'BUY'/'SELL' 比较导致永不匹配 —— 旧代码在此数据下必失败
+    # 用 'BUY'/'SELL' 比较会永不匹配
     fills = [FakeFill('BOT', 'AAA', 1000, 99.0)]
     m._backfill_csv(fills, 'BUY', 'sell', sell_csv)
     df = pd.read_csv(sell_csv)
@@ -447,7 +445,7 @@ async def main():
         failures.append('F6c')
 
     # F6d: buy.csv 平仓回写（平仓=卖出，真实协议 side='SLD'）
-    # 9.8 ASAN 事故直接复现：旧代码 side=='SELL' 对 'SLD' 永不匹配 → "无需补写"死分支
+    # side=='SELL' 对 'SLD' 永不匹配 → 会走"无需补写"死分支
     buy_csv_f6d = make_csv('buy_f6d.csv', [
         {'code': 'AAA', 'action': 'buy', 'entry_price': 100.0, 'vol': 1000}
     ])

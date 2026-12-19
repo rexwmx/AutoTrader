@@ -102,7 +102,7 @@ def main():
 
     async def run():
         await fire(bars1)
-        # 断言1: 09:30..10:20 全部已写（51 行；现行语义=每根 bar 出现即处理，与线上一致）
+        # 09:30..10:20 全部已写（51 行；每根 bar 出现即处理，与线上一致）
         import pandas as pd
         df = pd.read_csv(csv)
         assert len(df) == 51, f"T1 rows={len(df)}"

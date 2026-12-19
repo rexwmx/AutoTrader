@@ -26,7 +26,6 @@ BASE_RUNTIME_DIR = Path(__file__).resolve().parent / 'trade_log'
 # 1分钟数据子目录名
 MINUTE_DATA_DIR = '1min'
 
-# 日志文件名
 LOG_FILE_NAME = 'hedge_trade.log'
 
 # 输出文件名

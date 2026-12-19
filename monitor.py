@@ -100,7 +100,6 @@ async def wait_for_order_final(trade: Trade, expected_volume: int = 0,
         if _settle(trade_obj) is not None:
             completion_event.set()
 
-    # 绑定事件
     event_name = None
     event_obj = None
     for name in ['statusEvent', 'statusUpdateEvent', 'updateEvent']:
@@ -120,10 +119,8 @@ async def wait_for_order_final(trade: Trade, expected_volume: int = 0,
         if s is not None:
             return s
 
-        # 异步等待
         await asyncio.wait_for(completion_event.wait(), timeout=timeout_seconds)
 
-        # 结算后再做一次 Cancelled 延迟确认
         s = _settle(trade)
         if s == 'Cancelled':
             return await _confirm_cancelled()
@@ -147,7 +144,6 @@ async def wait_for_order_final(trade: Trade, expected_volume: int = 0,
         return 'Timeout'
 
     finally:
-        # 解绑事件
         if event_name:
             try:
                 event_obj -= on_status_update
@@ -185,11 +181,9 @@ def get_actual_filled_volume(trade: Trade) -> int:
     if trade is None:
         return 0
 
-    # 优先级1：orderStatus.filled
     if trade.orderStatus.filled > 0:
         return int(trade.orderStatus.filled)
 
-    # 优先级2：fills 列表
     if hasattr(trade, 'fills') and len(trade.fills) > 0:
         return int(sum(f.execution.shares for f in trade.fills))
 
@@ -203,11 +197,9 @@ def get_actual_fill_price(trade: Trade) -> float:
     if trade is None:
         return 0.0
 
-    # 优先级1：orderStatus.avgFillPrice
     if trade.orderStatus.avgFillPrice > 0:
         return float(trade.orderStatus.avgFillPrice)
 
-    # 优先级2：fills 列表加权平均
     if hasattr(trade, 'fills') and len(trade.fills) > 0:
         total_shares = sum(f.execution.shares for f in trade.fills)
         if total_shares > 0:

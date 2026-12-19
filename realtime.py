@@ -36,9 +36,8 @@ from strategy.base import Bar
 _EST = pytz.timezone('US/Eastern')
 
 # ==================== 流心跳看门狗参数 ====================
-# 1 分钟 bar 在开盘后应每根都有推送事件（含未完成 bar 的 tick 刷新）。
-# 全市场 15 只流动性标的里有任意一只 tick，心跳即刷新——
-# 因此「5 分钟零事件」是可靠的断流信号（比误报余量大，比 9/15 的 5.5 小时盲区短得多）。
+# 1 分钟 bar 在开盘后应每根都有推送事件（含未完成 bar 的 tick 刷新）；
+# 全市场 15 只流动性标的任意一只 tick 即刷新心跳，故「5 分钟零事件」是可靠的断流信号。
 FEED_CHECK_INTERVAL_SECONDS = 60   # 看门狗巡检周期
 FEED_STALE_SECONDS = 300           # 判定断流的静默时长阈值
 
@@ -53,12 +52,11 @@ class RealtimeDataRecorder:
 
         self.save_dir.mkdir(parents=True, exist_ok=True)
 
-        # ---- 订阅与回放安全状态（2026-09-15 事故修复） ----
+        # ---- 订阅与回放安全状态 ----
         # 当前已订阅标的（重订阅的名单源）
         self._subscribed_symbols: Dict[str, StockInfo] = {}
-        # 【2026-09-28】每条活跃的 1分钟 keepUpToDate 数据订阅：symbol -> BarDataList
-        # （其上有 .reqId）。重订阅前先取消本标的旧订阅，防止断流修复反复触发时
-        # 旧请求永不取消、一路累积，最终撞上 IB 对同时打开的历史/行情请求的数量上限。
+        # 每条活跃的 1分钟 keepUpToDate 数据订阅：symbol -> BarDataList（其上有 .reqId）。
+        # 重订阅前先取消旧订阅，避免断流修复反复触发时请求累积、撞上 IB 并发请求上限。
         self._active_bars: Dict[str, object] = {}
         # 全局心跳：任意一次 bar 事件推送即刷新（naive 本地时间，仅用于间隔比较）
         self._last_bar_event: Optional[datetime] = None
@@ -74,7 +72,7 @@ class RealtimeDataRecorder:
         self._watchdog_task: Optional[asyncio.Task] = None
         self._watchdog_quiet = lambda: False
 
-        # TWS 断连/流失效事件钩子（原先只打印在控制台，日志文件完全不可见）
+        # TWS 断连/流失效事件钩子
         self._attach_tws_event_listeners()
 
     # ------------------------------------------------------------------
@@ -239,8 +237,6 @@ class RealtimeDataRecorder:
         """重建单标的的 1 分钟 keepUpToDate 订阅（新 reqId、新 BarList、新 handler）"""
         symbol = stock.code
         try:
-            # 【2026-09-28】重订阅前先取消本标的旧订阅——断流修复反复触发时，
-            # 旧 keepUpToDate 请求若不取消会累积，最终撞上 IB 并发请求数量上限而新订阅被拒
             self._drop_subscription(symbol)
 
             contract = Stock(symbol, 'SMART', 'USD')
@@ -438,10 +434,9 @@ class RealtimeDataRecorder:
                     official_open_dt = dt_est.replace(hour=9, minute=30, second=0, microsecond=0)
                     if is_new_day:
                         stats["trade_date"] = current_trade_date
-                        # 【2026-09-27 修复】当天第一根 bar 若是 09:29 盘前 bar，
-                        # 不能直接取它的 open 作"当天开盘价"（旧行为会让全天
-                        # day_change_pct 都以盘前开盘价为基准）。盘前 bar 暂不设定
-                        # day_open，等第一根正式开盘 bar（≥09:30）到达时再取。
+                        # 当天第一根 bar 若是 09:29 盘前 bar，不能取它的 open 作
+                        # "当天开盘价"（否则全天 day_change_pct 都以盘前价为基准）；
+                        # 盘前 bar 不设 day_open，等首根正式开盘 bar（≥09:30）到达再取。
                         stats["day_open"] = bar.open if dt_est >= official_open_dt else None
                         stats["day_max"] = bar.high
                         stats["day_min"] = bar.low
@@ -517,10 +512,8 @@ class RealtimeDataRecorder:
                     self._mark_processed(symbol, dt_est)
 
                     # ============ 触发策略（异步、异常隔离，不阻塞/不污染K线写入）============
-                    # 断流门控：恢复后重放的「断流前历史 bar」只补写数据，不重放入策略——
-                    # 防止数百根过期 bar 用断流期间的旧价格冲撞策略状态
-                    # （2026-09-15：10:18 断流后若机械重放 10:19~15:50 共 300 余根 bar，
-                    #   会基于过期行情批量触发/扭曲止盈判断）
+                    # 断流门控：恢复后重放的「断流前历史 bar」只补写数据，不重放入策略，
+                    # 防止数百根过期 bar 用断流期间的旧价格冲撞策略状态。
                     if self.runner is not None:
                         boundary = self._strategy_resume_boundary.get(symbol)
                         if boundary is not None and dt_est < boundary:
@@ -571,11 +564,9 @@ class RealtimeDataRecorder:
                 return False
             contract = qualified[0]
 
-            # 【2026-09-28】用异步版 reqHistoricalDataAsync（不阻塞事件循环）。
-            # 旧同步版依赖 nest_asyncio 在运行中的循环里套 run_until_complete：subscribe_all
-            # 里 asyncio.gather 看似并发，实际每只都被同步调用串行阻塞，早完成标的的
-            # bar 回调要等晚发起标的返回才处理——这是"开盘第一根 bar 能否进策略靠运气"的
-            # 根因之一。async 版本让 gather 真正并发（与 _renew_symbol 口径一致）。
+            # 用异步版 reqHistoricalDataAsync（不阻塞事件循环），让 subscribe_all 的
+            # asyncio.gather 真正并发：同步调用会在事件循环里串行阻塞，早完成标的的
+            # bar 回调要等晚发起标的返回才处理。与 _renew_symbol 口径一致。
             bars = await self.ib.reqHistoricalDataAsync(
                 contract, endDateTime='', durationStr='2 D',
                 barSizeSetting='1 min', whatToShow='TRADES',

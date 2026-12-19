@@ -137,7 +137,7 @@ async def f1():
     ok &= check('F1a get_positions 剔除同名期权, 保留股票 -10',
                 set(snap.keys()) == {'X'} and snap['X']['position'] == -10, str(snap))
 
-    # 顺序颠倒（旧代码结果取决于 TWS 推送顺序，股票可能被期权顶掉）
+    # 顺序颠倒：结果不应取决于 TWS 推送顺序
     ib2 = ScriptedIB([FakePos('X', 50, 2.5, 'D1', 'OPT'),
                       FakePos('X', -10, 100.0, 'D1', 'STK')])
     snap2 = await P.get_positions(ib2, 'D1')
@@ -222,7 +222,7 @@ async def f2():
     base_dt = EST.localize(datetime(2026, 9, 27, 10, 0, 0))
     entry_dt = EST.localize(datetime(2026, 9, 27, 9, 30, 10))  # 建仓早于 bar
 
-    # ---- A: 定时冲刷 —— 激活前到达的 bar 必须在激活后被评估（不再永久丢弃） ----
+    # ---- A: 定时冲刷 —— 激活前到达的 bar 必须在激活后被评估 ----
     spyA = SpyStrategy()
     rA = build_runner(spyA)
     rA.active = True
@@ -299,7 +299,7 @@ def f3():
         dt = EST.localize(datetime.combine(today, datetime.min.time()).replace(hour=h, minute=m))
         return _FakeBar(dt, o, max(o, c), min(o, c), c)
 
-    # 09:29 盘前 bar（旧行为用它播种 day_open=100）; 09:30 正式开盘 o=105
+    # 09:29 盘前 bar(100) 用于验证不被当作 day_open; 09:30 正式开盘 o=105
     bars = _FakeBarsList([mk(9, 29, 100.0, 105.0),
                           mk(9, 30, 105.0, 110.0),
                           mk(9, 31, 110.0, 108.0)])
@@ -326,7 +326,7 @@ def f3():
         len(df) == 3
         and abs(pct[0] - 0.0) < 1e-9            # 09:29 盘前bar: 开盘价未定 → 0.0 占位
         and abs(pct[1] - pct_0930) < 1e-9
-        and abs(pct[2] - pct_0931) < 1e-9       # 旧行为此处为 (108-100)/100 = 8.0
+        and abs(pct[2] - pct_0931) < 1e-9       # 若用 09:29 盘前 bar 的开盘价则此处为 (108-100)/100 = 8.0
         and abs(pmax_last - pct_0930) < 1e-9
         and abs(pmin_last - pct_0931) < 1e-9,
         f'pct={pct} max={pmax_last} min={pmin_last} (期望 {pct_0930} / {pct_0931})')
@@ -381,13 +381,13 @@ async def f5():
 
     ib1 = ScriptedIB(raise_on_snap=True)        # 两账户严格快照均失败
     ib2 = ScriptedIB(raise_on_snap=True)
-    # 会话内"恰好"有平仓方向 fills（旧行为据此把账本标记成已平/两账户0持仓）
+    # 会话内"恰好"有平仓方向 fills（验证快照失败时不得据此标记已平）
     ib1._fills = [mk_fill('X', 'BUY', 100, 10.1, 'STK')]
     ib2._fills = [mk_fill('X', 'SELL', 100, 10.2, 'STK')]
 
     cm = C.CloseManager(ib1, ib2, 'D1', 'D2', sell_p, buy_p, trade_store=None)
     clear_log()
-    await cm.reconcile_csv_with_fills()         # 旧行为: 走到 _backfill_csv 把两行都标记已平
+    await cm.reconcile_csv_with_fills()         # 快照失败时必须整体取消补写，不得走 _backfill_csv 标记已平
 
     def _is_closed(path):
         df = pd.read_csv(path)

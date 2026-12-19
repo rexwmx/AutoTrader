@@ -30,7 +30,7 @@ ESTIMATED_COMMISSION_RATE = 0.0035
 CLOSE_RETRY_DELAY = 10
 CLOSE_MAX_RETRIES = 1
 CLOSE_CHECK_INTERVAL = 30
-# 【R9】退出回填前 fills 覆盖校验：收盘方向 fills 总量 < 计划平仓量 → 等待秒数后重取一次
+# 退出回填前 fills 覆盖校验：收盘方向 fills 总量 < 计划平仓量 → 等待数秒后重取一次
 FILLS_COVERAGE_RETRY_SECONDS = 5
 
 # 补写时间写入 CSV 使用的时区（美东），与全系统 Bar.dt / 建仓时间同一基准
@@ -158,19 +158,16 @@ class CloseManager:
                     self.logger.warning(f"⚠️ {symbol}: 重试前持仓复核失败: {e}")
 
                 if live is not None:
-                    # 方向显式判断（修复 9.8 ASAN 事故 Bug：旧式 (close_action=='buy')==(live<0)
+                    # 必须显式按方向判断：不能写成 (close_action=='buy')==(live<0)，
                     # 在 close_action='sell' 且 live==0 时 False==False→True，
-                    # 把"目标仓位已归零"误判为"仍持仓"，对 0 仓盲目补单→超时失败）：
+                    # 会把"目标仓位已归零"误判为"仍持仓"，对 0 仓盲目补单→超时失败。
                     #   buy 平空：目标仓 = 空头 (live<0)
                     #   sell 平多：目标仓 = 多头 (live>0)
                     target_still_open = (live < 0) if close_action == 'buy' else (live > 0)
                     if not target_still_open:
-                        # 【2026-09-27 修复】重试前复核发现目标方向仓位已不存在
-                        # （前单延迟成交/fake-Cancelled 落账）→ 停止补单防双重平仓，
-                        # 同时**按实际成交补记平仓账**：账户已无该方向持仓 =
-                        # 账上未平开仓批次必然已全部成交。
-                        # 旧行为：直接 return True 不写账，缺口留给退出补写
-                        # （而退出补写当时还有第2条缺陷，事件流路径无测试覆盖）。
+                        # 重试前复核发现目标方向仓位已不存在（前单延迟成交/fake-Cancelled 落账）
+                        # → 停止补单防双重平仓，同时按实际成交补记平仓账：
+                        # 账户已无该方向持仓 = 账上未平开仓批次必然已全部成交。
                         booked = await self._book_close_confirmed_flat(
                             ib, account, symbol, close_action, volume, open_price,
                             open_action, csv_path,
@@ -318,14 +315,11 @@ class CloseManager:
         # 供"重试前复核已平"分支按实际成交补记平仓账（价格取该单实际成交均价）
         self._last_trade = trade
 
-        # 【统一"等订单完成"】wait_for_trade_completion 已于 2026-09-27 升级为
-        # monitor.wait_for_order_final 语义：等全量成交或订单终态才结算，
-        # 部分成交+仍在工作不再提前返回（旧行为会让下面的"部分成交"分支
-        # 误撤仍在工作的剩余挂单 —— 市价单分笔成交时的竞态根因）
-        # 【2026-09-28 强平提速】强平模式每笔等待 120s→60s：
-        # 单标的从最坏 ~4.2 分钟（120+10+120）降到 ~2.2 分钟（60+10+60），
-        # 第二/三轮才能在收盘前落进可成交窗口（2026-09-21 15:55 起强平
-        # 拖过 16:00、收盘后 40 分钟空转的审查发现）。
+        # wait_for_trade_completion 语义 = monitor.wait_for_order_final：等全量成交或
+        # 订单终态才结算；部分成交+仍在工作不提前返回（否则下面"部分成交"分支
+        # 会误撤仍在工作的剩余挂单 —— 市价单分笔成交时的竞态根因）。
+        # 强平模式每笔等待 60s（非强平 120s）：单标的从最坏 ~4.2 分钟（120+10+120）
+        # 降到 ~2.2 分钟（60+10+60），第二/三轮才能在收盘前落进可成交窗口。
         status = await wait_for_trade_completion(trade, timeout_seconds=60 if force else 120)
 
         if status != 'Filled':
@@ -340,10 +334,9 @@ class CloseManager:
         close_vol = get_filled_volume(trade)
 
         # ==================== 核心规则：部分成交 ≠ 平仓完成 ====================
-        # 【2026-09-27】wait 已升级：到达这里时订单要么**终态**（部分成交+Cancelled，
-        # 剩余量已死，下面 cancel 为无操作幂等），要么**超时**（仍在工作 → 撤剩余挂单）。
-        # 旧竞态（部分成交+仍工作即被判"未平"并撤杀剩余量）已随统一 wait 消除。
-        # 规则不变：未全部成交一律视为"未平仓"——绝不提前写 CSV，
+        # 到达这里时订单要么已终态（部分成交+Cancelled，剩余量已死，下面 cancel 幂等），
+        # 要么超时（仍在工作 → 撤剩余挂单）。
+        # 未全部成交一律视为"未平仓"——绝不提前写 CSV，
         # 交回重试/下一轮按实况数量补平（重试前复核已平 → 按实际成交补记账）。
         if close_vol < volume:
             self.logger.warning(
@@ -514,8 +507,8 @@ class CloseManager:
 
                 await self._force_close_positions(pos1, pos2)
 
-                # 【2026-09-28 收盘即停】每轮结束先查是否已到收盘：
-                # 已到收盘则不再开下一轮（收盘后普通市价单无法再成交，继续只会空转）
+                # 收盘即停：每轮结束先查是否已到收盘，已收盘则不再开下一轮
+                # （收盘后普通市价单无法再成交，继续只会空转）
                 now = datetime.datetime.now()
                 if close_deadline is not None and now >= close_deadline:
                     self.logger.critical(
@@ -623,11 +616,10 @@ class CloseManager:
         # 等待几秒让 TWS 完成最后的成交回报
         await asyncio.sleep(5)
 
-        # 刷新持仓，确认是否真的全部平仓（用权威快照，不用长寿命缓存）
-        # 关键：取数失败必须如实报错，绝不能静默当成"0持仓"而宣称"已全部平仓"
-        # 【2026-09-22 硬化】snap_failed=True 时下面"空 remaining"不可信——
-        # 下游补写据此【整账户禁用】"记已平"（旧版失败后 remaining={} 仍照常补写，
-        # 强平失败的残留仓位会被补记成已平）。重试版降低退出时点抖动误判。
+        # 刷新持仓，确认是否真的全部平仓（用权威快照，不用长寿命缓存）。
+        # 取数失败必须如实报错，绝不能静默当成"0持仓"而宣称"已全部平仓"；
+        # snap_failed=True 时下面"空 remaining"不可信 → 下游据此整账户禁用"记已平"
+        # （否则强平失败的残留仓位会被补记成已平）。重试版降低退出时点抖动误判。
         snap_failed = False
         try:
             snap1 = await get_positions_strict_with_retry(self.ib1, self.account1)
@@ -643,12 +635,11 @@ class CloseManager:
             remaining1, remaining2 = {}, {}
 
         if snap_failed:
-            # CRITICAL 已在取数失败处给出；"已清仓"判定不成立，禁止宣称 ✅
-            # 【2026-09-27 硬化】终态持仓未知时，**任何路径**都不得补记"已平"：
-            # 事件流路径已由 holding_symbols=None 整账户禁用，但旧 CSV 兜底路径
-            # (_backfill_csv) 此前仍会仅凭 fills 把账上全部未平行标记为已平——
-            # 即"取数失败后仍把账本强制成两账户0持仓"（实际可能仍有残留仓）。
-            # 统一口径：到此直接结束，留给"退出前持仓终态确认失败"的人工核查。
+            # CRITICAL 已在取数失败处给出；"已清仓"判定不成立，禁止宣称 ✅。
+            # 终态持仓未知时任何路径都不得补记"已平"：事件流路径由 holding_symbols=None
+            # 整账户禁用，旧 CSV 兜底路径同理不得仅凭 fills 把账上未平行标记为已平
+            # （否则"取数失败"会把账本强制成两账户0持仓，实际可能仍有残留仓）。
+            # 到此直接结束，留给"退出前持仓终态确认失败"的人工核查。
             self.logger.critical(
                 "🚨 退出补写整体取消（事件流 + 旧CSV 双路径）—— 终态持仓快照不可用，"
                 "无法确认任何标的已清仓，禁止把账本补记成'两账户0持仓'；"
@@ -665,7 +656,6 @@ class CloseManager:
         else:
             self.logger.info("✅ TWS 确认：所有持仓已平仓，两账户0持仓")
 
-        # 从 TWS 获取今日所有成交记录
         try:
             fills1 = self.ib1.fills()
             fills2 = self.ib2.fills()
@@ -673,8 +663,7 @@ class CloseManager:
             self.logger.error(f"❌ 获取 fills 失败: {e}")
             return
 
-        # 【R9】退出回填前核对：收盘方向 fills 总量 ≥ 计划平仓量；不足则等 5s 重取一次
-        # （2026-09-21 15:55 MSTR 卖单 fills 未全部到达时，旧成交被错配到 fake lot 的根因）
+        # 退出回填前核对：收盘方向 fills 总量 ≥ 计划平仓量；不足则等 5s 重取一次。
         fills1, fills2 = await self._ensure_fills_coverage(fills1, fills2)
 
         if self.trade_store is not None:
@@ -696,7 +685,7 @@ class CloseManager:
         self._backfill_csv(fills2, 'SELL', 'buy', self.buy_csv_path)
 
     # ------------------------------------------------------------------
-    # 【R9】退出回填前 fills 覆盖校验
+    # 退出回填前 fills 覆盖校验
     # ------------------------------------------------------------------
     def _planned_close_by_symbol(self, account: str) -> dict:
         """该账户的计划平仓量 = 未完成开仓
@@ -1113,8 +1102,8 @@ class CloseManager:
                 row_vol = 0
 
             # ==================== 核心规则：成交必须完整覆盖开仓记录才允许标记已平仓 ====================
-            # 旧代码只要有任何一笔平仓成交就补写整行，部分成交也会被标记"已平仓"，
-            # 直接造成 "CSV 显示已全部平仓、账户仍有持仓" 的错账。未覆盖的行必须保留未平仓标记。
+            # 只要有任何一笔平仓成交就补写整行，会把部分成交也标记"已平仓"，
+            # 造成 "CSV 显示已全部平仓、账户仍有持仓" 的错账。未覆盖的行保留未平仓标记。
             if row_vol > 0 and total_fill < row_vol:
                 fill_vol_by_symbol[symbol] = 0
                 self.logger.critical(
@@ -1140,17 +1129,13 @@ class CloseManager:
             profit = gross_profit - commission
 
             # 使用最后一笔成交的时间
-            # ==================== 时区加固（9.14 SBET/ASST、9.16 EOSE、9.18 GNRC/RXRX/ABSI 事故） ====================
-            # 历史问题：TWS(paper) 以「UTC 墙钟字符串」回报成交时间，ib_async 默认(TimezoneTWS='')
-            # 把 naive 时间按**机器本地时区(美东)**解释后再转 UTC —— 解码出的时刻整体偏移 4h(EDT)；
-            # 旧代码直接 strftime 写入 CSV，最终记录比真实美东时间偏 **8 小时**（如 15:50:09 → 23:50:09）。
-            # 修复：
-            #   1) account.py 建连时设 ib.TimezoneTWS='UTC'（告知 ib_async TWS 回报用 UTC），
-            #      使 execution.time 成为正确时刻；
-            #   2) 此处统一转美东(_EST_TZ)再写账本；
-            #   3) 兜底：用「成交回报收到时刻」(fill.time，机器时钟、不受 TWS 时区设置影响) 交叉校验，
-            #      偏差 >10 分钟说明时区约定已失效 —— 改用收到时刻并记 CRITICAL，绝不把坏时间写进账本。
-            # （加固逻辑已抽取为 _resolve_close_time，与事件流回填路共用，保证两条路径行为一致）
+            # ==================== 时区加固 ====================
+            # TWS 以「UTC 墙钟字符串」回报成交时间；ib_async 默认(TimezoneTWS='') 会把 naive 时间
+            # 按机器本地时区(美东)解释后再转 UTC，导致解码时刻整体偏移 4h(EDT)，直接写入会偏差 8 小时。
+            # 约定：account.py 建连时设 ib.TimezoneTWS='UTC'，此处统一转美东(_EST_TZ)再写账本；
+            # 并用「成交回报收到时刻」(fill.time，机器时钟、不受 TWS 时区设置影响) 交叉校验，
+            # 偏差 >10 分钟说明时区约定已失效 —— 改用收到时刻并记 CRITICAL，绝不把坏时间写进账本。
+            # （逻辑已抽取为 _resolve_close_time，与事件流回填路共用，保证两条路径行为一致）
             close_dt_str = self._resolve_close_time(close_fills_by_symbol[symbol], symbol)
 
             close_data = {

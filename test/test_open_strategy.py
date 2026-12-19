@@ -482,7 +482,7 @@ def main():
     check('B4 H=2.99→情况6：bar1无动作，bar2 close低于bar1 → 第二分钟平多',
           len(s) == 1 and is_special(s[0]) and '情况6' in s[0].reason, len(s))
 
-    # 情况7(bar1 pending) + 次日 bar2 命中（验证 pending 的 bar2 分支）
+    # 情况7(bar1 pending) + 次日 bar2 命中（验证 pending 的 bar2 分支） [待确认]
     strat, inner = mk()
     strat.on_entry('X', 'account2', 100.0, 10, ENTRY)
     s = feed(strat, POS_LONG, [
@@ -543,7 +543,7 @@ def main():
         # R5 特殊平仓执行失败 → 定案回滚 → 后续 bar 原策略接管并再次触发
         r5, s5, i5, fcm5, calls5 = build_runner(
             snap2={'X': {'position': 10, 'avgCost': 100.0}})
-        fcm5.result = False                       # 所有平仓执行均失败
+        fcm5.result = False
         r5.on_entry('X', 'account2', 100.0, 10, ENTRY)
         await r5.on_bar(bar1(100.0, 101.2, 99.9, 100.7))       # 特殊平仓 → 失败
         rolled = s5.states['X'].long.outcome == UNSET

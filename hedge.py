@@ -30,12 +30,12 @@ from constants import (
     SHORTABLE_TICK_ID, SHORTABLE_CHECK_TIMEOUT, BACKFILL_FILL_WAIT_SECONDS
 )
 
-# 【R2】确认阶段双快照间隔：第 1 次快照 + 5s 后第 2 次快照取并集
-# （2026-09-21 INFQ 类"撤单后才落账"的空头由第 2 次快照接住）
+# 确认阶段双快照间隔：第 1 次快照 + 5s 后第 2 次快照取并集，
+# 以接住"撤单后才落账"的空头
 CONFIRM_UNION_DELAY_SECONDS = 5.0
 
 
-# ==================== [2026-10-09 修复] 短卖资格（SHORTABLE tick）+ 撤单防线 ====================
+# ==================== 短卖资格（SHORTABLE tick）+ 撤单防线 ====================
 
 async def is_shortable(ib: IB, symbol: str,
                        timeout: float = SHORTABLE_CHECK_TIMEOUT) -> Optional[bool]:
@@ -162,17 +162,17 @@ async def verify_buy_position(ib2: IB, symbol: str, expected_volume: int = 0,
     return {'exists': False, 'volume': 0, 'avg_cost': 0.0}
 
 
-# ==================== 新版建仓三阶段（开市前一分钟预挂单 + 开盘确认 + 双通道并发） ====================
+# ==================== 新版建仓三阶段（开市前一分钟预挂单 + 开盘确认 + 双通道并发） ==================== [待确认]
 # 目标：对冲建仓 + 1分钟数据订阅全部在开市第一分钟内完成，
 # 使第一根1分钟bar收盘后立即激活策略。
 #
 # 阶段 6.1 pre_submit_sell_orders     盘前(开盘-60s)并发预下卖空单（TWS 置 PreSubmitted，开盘自动撮合）
-#                                     【2026-10-09】提交前SHORTABLE短卖资格预检 + 自动从后续候选补位
-# 阶段 6.2 confirm_short_positions    开盘+45s（或不晚于提交+45s，全部订单到终态可提前）
+#                                     提交前 SHORTABLE 短卖资格预检 + 自动从后续候选补位
+# 阶段 6.2 confirm_short_positions    开盘+45s（或不晚于提交+45s，全部订单到终态可提前） [待确认]
 #                                     撤残单(whyHeld诊断/防假Cancelled)、权威快照确认空头、写账本
-# 阶段 6.3 execute_hedge_buys         账户2 并发买入对冲（与 1 分钟数据订阅走不同 TCP 连接，双通道并行）
-#                                     【2026-10-09】实际建仓由阶段7收敛循环(reconcile_positions)负责
-# 阶段 6.4 backfill_short_positions   【2026-10-09 新增】确认不足10只时，下一批候选自动补位
+# 阶段 6.3 execute_hedge_buys         账户2 并发买入对冲（与 1 分钟数据订阅走不同 TCP 连接，双通道并行） [待确认]
+#                                     实际建仓由阶段7收敛循环(reconcile_positions)负责
+# 阶段 6.4 backfill_short_positions   确认不足10只时，下一批候选自动补位
 
 
 async def pre_submit_sell_orders(
@@ -307,22 +307,17 @@ async def confirm_short_positions(
     logger = get_logger()
 
     # ---- 1) 并发送撤所有"未完全成交"的订单（含本地已标 Cancelled 的）----
-    # 【2026-10-09 修复】旧逻辑按本地状态 (status not in Filled/Cancelled/Inactive)
-    # 筛选待撤单——但 ib_async 遇到非警告错误（如修复前未设 TIF 的 10349）会**本地
-    # 把订单标记为 Cancelled**（"假 Cancelled"），交易所侧订单可能仍然挂单：
-    # 按旧逻辑被放行的单会在撤单后迟到成交，变成没有对冲的裸空头。
-    # 现在：所有 filled < 下单总量 的订单一律重发 cancelOrder
-    # （对确实已撤的单 TWS 回 203 "already canceled"，无害）。
-    # 用 order.totalQuantity（下单时确定）而非 orderStatus.remaining（依赖回报，
-    # 极端情况下未更新会漏撤）。
+    # 不能用本地状态筛选待撤单：ib_async 会把非警告错误（如未设 TIF 的 10349）视为硬错误
+    # 并在本地标记 Cancelled（"假 Cancelled"），但交易所侧订单可能仍挂单，
+    # 放行后会迟到成交成裸空头。因此 filled < 下单总量的一律重发 cancelOrder
+    # （已撤单 TWS 回 203 "already canceled"，无害）。
+    # 用 order.totalQuantity（下单时确定）而非 orderStatus.remaining（依赖回报，极端情况下未更新会漏撤）。
     pending_cancel = [
         t for (_stock, t) in submitted_trades
         if t is not None and t.orderStatus.filled < t.order.totalQuantity
     ]
     if pending_cancel:
-        # 【2026-10-09 修复】撤单前逐笔落诊断日志：10/9 的 10 只未成交空单
-        # 现有日志既没有 whyHeld（如 'locate' = 无券可借）、也没有区分
-        # Paper 撮合慢 / 延迟开盘，无从定位原因；现在全部写进 log。
+        # 撤单前逐笔落诊断日志：whyHeld 可区分 'locate'（无券可借）、Paper 撮合慢、延迟开盘
         fake_cancelled = []
         for t in pending_cancel:
             st = t.orderStatus
@@ -343,12 +338,12 @@ async def confirm_short_positions(
         failed_cancels = sum(1 for r in cancel_results if r is not True)
         if failed_cancels:
             logger.warning(f"⚠️ [撤单] {failed_cancels} 笔撤单异常，以持仓快照为准（未成交不持仓则无敞口）")
-        # 一次 settle，让 TWS 完成撤单与持仓落账（替代每单串行 0.5s）
+        # 一次 settle，让 TWS 完成撤单与持仓落账
         await asyncio.sleep(settle_seconds)
     else:
         logger.info("🛑 [撤单] 无未成交挂单，直接确认持仓")
 
-    # ---- 2) 【R2 双快照】权威快照（严格版 + 重试）×2，取并集 ----
+    # ---- 2) 权威快照（严格版 + 重试）×2，取并集 ----
     pos1 = await get_positions_strict_with_retry(ib1, account1, retries=3, delay=2.0)
     logger.debug(f"📊 确认快照#1: {len(pos1)} 只空头")
     # 无论撤单与否都保留 5s 间隔：Paper 持仓落账本就可能晚于成交（撤单/成交均可能）
@@ -449,7 +444,7 @@ async def backfill_short_positions(
         await asyncio.gather(*(_recancel(ib1, t) for t in to_cancel), return_exceptions=True)
         await asyncio.sleep(2.0)  # settle：TWS 完成撤单与持仓落账
 
-    # ---- 4) 双快照（R2）确认新增空头 ----
+    # ---- 4) 双快照确认新增空头 ----
     pos1 = await get_positions_strict_with_retry(ib1, account1, retries=3, delay=2.0)
     await asyncio.sleep(CONFIRM_UNION_DELAY_SECONDS)
     pos1_b = await get_positions_strict_with_retry(ib1, account1, retries=3, delay=2.0)
@@ -528,7 +523,7 @@ async def execute_hedge_buys(
 
             if status == 'Filled' and fill_vol > 0:
                 cost = fill_price * fill_vol
-                # ==================== 账本写入：事件流优先，旧 CSV 兜底 ====================
+                # ==================== 账本写入：事件流优先，CSV 兜底 ====================
                 if trade_store is not None:
                     trade_store.append_open(
                         account='account2', symbol=symbol, price=fill_price, volume=fill_vol,
@@ -562,7 +557,7 @@ async def execute_hedge_buys(
 async def perform_hedging(
         ib1: IB, ib2: IB, candidates: List[StockInfo], runtime_dir: Path,
         sell_csv_path: Path, buy_csv_path: Path, target_count: int = TARGET_HEDGED_COUNT,
-        runner=None,   # 【新增】StrategyRunner（可选，None 则不通知策略）
+        runner=None,   # 可选：StrategyRunner，None 时不通知策略
 ) -> Tuple[List[StockInfo], List[HedgeOrder]]:
     logger = get_logger()
     logger.info(f"{'=' * 50}\n开始对冲交易 (简化模式) | 提交: {BATCH_SIZE}个 | 等待: {ORDER_TIMEOUT}秒")
@@ -588,7 +583,6 @@ async def perform_hedging(
             return
         hedge_order.volume = vol
 
-        # 1. 提交 Sell 订单
         sell_trade = await submit_sell_order(ib1, symbol, vol)
         if not sell_trade:
             hedge_order.status = 'failed'
@@ -596,7 +590,6 @@ async def perform_hedging(
         hedge_order.sell_trade = sell_trade
         hedge_order.sell_submit_time = datetime.datetime.now()
 
-        # 2. 等待 Sell 成交
         sell_status = await wait_for_trade_completion(sell_trade, ORDER_TIMEOUT)
 
         if sell_status != 'Filled':
@@ -606,7 +599,6 @@ async def perform_hedging(
             logger.warning(f"⚠️ {symbol}: 卖空未成交 (status={sell_status}, filled=0)")
             return
 
-        # 3. Sell 成交！记录 CSV
         hedge_order.status = 'sell_filled'
         hedge_order.sell_fill_time = datetime.datetime.now()
         hedge_order.sell_price = get_fill_price(sell_trade)
@@ -620,7 +612,7 @@ async def perform_hedging(
         logger.info(
             f"💰 {symbol}: 卖空成交 {vol}股 @ ${hedge_order.sell_price:.2f} (status={sell_trade.orderStatus.status})")
 
-        # 【新增】通知策略：账户1 sell 建仓成功（真实成交时间）
+        # 通知策略：账户1 sell 建仓成功（真实成交时间）
         if runner is not None:
             try:
                 runner.on_entry(
@@ -630,7 +622,6 @@ async def perform_hedging(
             except Exception as e:
                 logger.warning(f"⚠️ {symbol}: 通知策略(account1)失败: {e}")
 
-        # 4. 提交对冲 Buy 订单
         buy_trade = await submit_buy_order(ib2, symbol, vol)
         if not buy_trade:
             hedge_order.status = 'sell_only'
@@ -638,10 +629,9 @@ async def perform_hedging(
         hedge_order.buy_trade = buy_trade
         hedge_order.buy_submit_time = datetime.datetime.now()
 
-        # 5. 等待 Buy 成交
         buy_status = await wait_for_trade_completion(buy_trade, ORDER_TIMEOUT)
 
-        # ==================== 关键修复：买入订单持仓验证 ====================
+        # ==================== 买入订单成交验证（假 Cancelled 兜底） ====================
         if buy_status != 'Filled':
             logger.debug(f"🔍 {symbol}: 买入订单状态 {buy_status}，验证账户2实际持仓...")
             pos_info = await verify_buy_position(ib2, symbol, vol)
@@ -659,7 +649,6 @@ async def perform_hedging(
                 logger.error(f"❌ {symbol}: 对冲买入未成交 (status={buy_status}, filled=0)")
                 return
 
-        # 6. Buy 成交！记录 CSV
         hedge_order.status = 'hedged'
         hedge_order.buy_fill_time = datetime.datetime.now()
         if hedge_order.buy_price == 0.0:
@@ -672,7 +661,7 @@ async def perform_hedging(
             entry_price=hedge_order.buy_price, vol=vol, total_cost=buy_cost, fund_used=buy_cost
         ), buy_csv_path)
 
-        # 【新增】通知策略：账户2 buy 建仓成功（真实成交时间）
+        # 通知策略：账户2 buy 建仓成功（真实成交时间）
         if runner is not None:
             try:
                 runner.on_entry(

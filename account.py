@@ -9,10 +9,9 @@ from ib_async import IB
 from logger import get_logger
 
 # ==================== TWS 错误码语义分级 ====================
-# ib_async 把 TWS 下发的所有 error（订单被拒 201、历史数据错误 162、限流、
-# 断连 1100/1101 等）统一通过 errorEvent(reqId, errorCode, errorString, contract)
-# 转发（见 ib_async/wrapper.py）。这里按错误码选择日志级别，便于告警区分。
-# 具体含义参照 IBKR API Reference 的错误码表。
+# ib_async 把所有 TWS error（订单被拒 201、历史数据 162、限流、断连 1100/1101 等）
+# 统一经 errorEvent(reqId, errorCode, errorString, contract) 转发（见 ib_async/wrapper.py）；
+# 此处按错误码选择日志级别，便于告警区分。错误码含义参照 IBKR API Reference 错误码表。
 _TWS_ERROR_CODES = {
     # 行情 / 历史数据请求错误
     162, 167, 169,
@@ -85,20 +84,18 @@ async def connect_account(host: str, port: int,
     logger = get_logger()
     ib = IB()
     # ==================== 必须声明：TWS 以 UTC 回报时间 ====================
-    # 背景（9.14 SBET/ASST、9.16 EOSE、9.18 GNRC/RXRX/ABSI 平仓时间异常事故）：
     # TWS/Paper 的成交回报时间是「UTC 墙钟」；ib_async 默认(TimezoneTWS='')会把 naive
-    # 时间按机器本地时区(本机=美东)解释，解码出的时刻整体偏移 4 小时(EDT)，
-    # 退出前 CSV 补写(close.py)若直接采用该时间会把平仓时间多写 8 小时。
+    # 时间按机器本地时区(本机=美东)解释，解码出的时刻整体偏移 4 小时(EDT)。
     # 此处显式告知 ib_async「TWS 用的是 UTC」→ execution.time 即为正确 UTC 时刻；
     # close.py 补写时再统一转美东时间并做收到时刻交叉校验。
-    # ⚠️ 请勿删除；若日后 TWS 时区设置(TWS: 文件→设置→时间和日历)改动，须同步更新此值。
+    # ⚠️ 请勿删除；若 TWS 时区设置(TWS: 文件→设置→时间和日历)改动，须同步更新此值。
     ib.TimezoneTWS = 'UTC'
 
     try:
         logger.info(f"正在连接 {name} ({host}:{port}, clientId={client_id})...")
         await ib.connectAsync(host, port, clientId=client_id)
         logger.info(f"✅ {name} 连接成功")
-        # 挂全量 TWS 错误日志监听器（两个账户都要，账户2 的下单报错此前完全无记录）
+        # 挂全量 TWS 错误日志监听器（两个账户都要）
         install_tws_error_logger(ib, name)
         return ib
     except Exception as e:
@@ -166,24 +163,20 @@ async def connect_both_accounts(
     """
     logger = get_logger()
 
-    # 连接账户1（做空账户）
     ib1 = await connect_account(host, port1, client_id1, "账户1(做空)")
     if not ib1:
         return None, None, '', ''
 
-    # 连接账户2（对冲账户）
     ib2 = await connect_account(host, port2, client_id2, "账户2(对冲)")
     if not ib2:
         ib1.disconnect()
         return None, None, '', ''
 
-    # 验证账户1
     if not verify_paper_account(ib1, "账户1"):
         ib1.disconnect()
         ib2.disconnect()
         return None, None, '', ''
 
-    # 验证账户2
     if not verify_paper_account(ib2, "账户2"):
         ib1.disconnect()
         ib2.disconnect()

@@ -234,9 +234,8 @@ class DynamicTPStrategy(BaseStrategy):
             self._remember_bar(st, bar, dt, update_legs=False)
             return []
 
-        # 【关键】建仓时间门控：bar 必须“收盘于建仓之后”才参与决策。
-        # 旧实现用 bar.dt <= entry_time，会把 09:30 这根包含建仓时刻的 bar 丢掉；
-        # 宝典4 要求建仓 1 分钟内完成、从第一根 bar 开始执行。
+        # 【关键】建仓时间门控：bar 必须“收盘于建仓之后”才参与决策
+        # （宝典4 要求建仓 1 分钟内完成、从第一根 bar 开始执行）。
         bar_end = dt + datetime.timedelta(seconds=BAR_SECONDS)
         if bar_end <= st.entry_time:
             self._remember_bar(st, bar, dt, update_legs=False)
@@ -344,10 +343,9 @@ class DynamicTPStrategy(BaseStrategy):
             return self._mark_signal(st, leg, side, sig, bar, dt)
 
         # ---- 7) 1-1-2 小 PEAK 红升/绿降 ----
-        # 【歧义/优先级】文档 1-1-2-1-3（PEAK 3.33/Close 1.91）要求红升直接平，
-        # 而同一 bar 也可能满足 1-4 的一阶过界判断（|close-open| >= |peak-line|）。
-        # 这里让 1-1-2 先于 1-4：小 PEAK 的红升形态优先；PEAK>=4% 时 1-1-2 不生效，
-        # 仍由 1-4 接管（对应 1-1-2-1-4 的 6.02 例子）。
+        # 【歧义/优先级】同一 bar 可能同时满足 1-1-2 红升与 1-4 一阶过界判断
+        # （|close-open| >= |peak-line|）；这里让 1-1-2 先于 1-4：小 PEAK 的红升形态优先，
+        # PEAK>=4% 时 1-1-2 不生效，仍由 1-4 接管（对应 1-1-2-1-4 的 6.02 例子）。
         if self.enable_1_1_2:
             sig = self._check_1_1_2(leg, bar, a, side, prev_close, volume)
             if sig is not None:
@@ -679,7 +677,6 @@ class DynamicTPStrategy(BaseStrategy):
         if peak_pct < 2.0:
             return None
 
-        # 3-1 常规
         if peak_pct < 6.0:
             line_pct = peak_pct * 0.50
         else:

@@ -313,9 +313,8 @@ async def scenario_t9():
     print(f'   fills()调用次数={cm.ib1.calls}/1（未入账180≥计划180，无等待重取）')
     ok &= check('T9a 已入账旧成交不凑够覆盖数(无需重取)', a, f'calls={cm.ib1.calls}')
 
-    # T9b（反例锚定）："已入账 fills 被当成 have"的旧口径假通过：
-    # open 120、已入账 60、会话 fills 仅 60（全部已入账）→ 未入账 have 必须 = 0
-    # → 覆盖校验判"不足"（旧版 60 ≥ 60 会假通过 → 拿旧 fills 顶替补记）
+    # T9b（反例锚定）：open 120、已入账 60、会话 fills 仅 60（全部已入账）
+    # → 未入账 have 必须 = 0，覆盖校验须判"不足"（否则会拿已入账 fills 顶替补记）
     clear_log()
     s2 = new_store('t9b')
     s2.append_open('account1', 'KKK', price=10.0, volume=120, strategy='hedge', reason='开仓')

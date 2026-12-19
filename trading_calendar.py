@@ -45,7 +45,6 @@ async def check_trading_day(ib: IB) -> Tuple[bool, str, str, str]:
             logger.error("❌ 无法获取SPY合约详情，请检查TWS连接")
             return False, "", "", ""
 
-        # 获取美东当前日期
         now_est = get_current_time_est()
         today_str = now_est.strftime('%Y%m%d')
 
@@ -53,14 +52,12 @@ async def check_trading_day(ib: IB) -> Tuple[bool, str, str, str]:
         liquid_hours = details[0].liquidHours
         schedules = liquid_hours.split(';')
 
-        # 查找今日的交易安排
         today_schedule = None
         for s in schedules:
             if s.startswith(today_str):
                 today_schedule = s
                 break
 
-        # 判断是否休市
         if not today_schedule or "CLOSED" in today_schedule.upper():
             logger.info(f"📅 今日({today_str})非交易日（休市）")
             return False, "", "", today_str
@@ -71,7 +68,6 @@ async def check_trading_day(ib: IB) -> Tuple[bool, str, str, str]:
             logger.error(f"❌ 无法解析交易时间: {today_schedule}")
             return False, "", "", today_str
 
-        # 提取时间部分
         open_part = parts[0]
         close_part = parts[1]
 
@@ -102,18 +98,17 @@ def wait_until_time(target_hour: int, target_minute: int, target_second: int = 0
         target_second: 目标秒 (0-59)，默认为 0 秒
     """
     logger = get_logger()
-    last_logged_minutes = -1  # 用于防止日志刷屏
+    last_logged_minutes = -1
     target_time = datetime.time(int(target_hour), int(target_minute), int(target_second))
 
     while True:
         now_est = get_current_time_est()
         current_time = now_est.time()
 
-        # 已到达或超过目标时间（目标时间已过去则立即返回，支持晚启动场景）
+        # 已到达或超过目标时间立即返回（支持晚启动）
         if current_time >= target_time:
             return
 
-        # 计算需要等待的秒数（含秒级差值）
         wait_seconds = (
                 (target_time.hour - current_time.hour) * 3600 +
                 (target_time.minute - current_time.minute) * 60 +
@@ -123,7 +118,7 @@ def wait_until_time(target_hour: int, target_minute: int, target_second: int = 0
         if wait_seconds > 0:
             remaining_minutes = wait_seconds // 60
 
-            # 只在剩余分钟数发生变化时打印日志，避免每秒刷屏
+            # 仅在剩余分钟数变化时打印，避免每秒刷屏
             if remaining_minutes != last_logged_minutes:
                 logger.info(
                     f"⏳ 等待至 {target_hour:02d}:{target_minute:02d}:{target_second:02d} 美东时间... "
@@ -131,7 +126,6 @@ def wait_until_time(target_hour: int, target_minute: int, target_second: int = 0
                 )
                 last_logged_minutes = remaining_minutes
 
-            # ==================== 修改点：每秒轮询，保证秒级精度 ====================
             time_module.sleep(min(1, wait_seconds))
         else:
             return

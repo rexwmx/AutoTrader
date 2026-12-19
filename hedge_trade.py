@@ -41,10 +41,9 @@ from position import (
     reconcile_positions, get_positions_strict_with_retry, PositionSnapshotError,
 )
 from realtime import RealtimeDataRecorder
-from close import CloseManager  # 新增导入
-from reconnect import IBReconnector, sync_after_reconnect  # 2026-09-28 断线自动重连
+from close import CloseManager
+from reconnect import IBReconnector, sync_after_reconnect  # 断线自动重连
 
-# 【新增】策略系统
 from strategy import DynamicTPStrategy, OpenWindowStrategy
 from strategy_runner import StrategyRunner
 
@@ -182,8 +181,7 @@ async def main():
         ib2.disconnect()
         return
 
-    # ---- 从 TWS 返回的开盘时间推导 open_dt（美东 aware），供阶段5.5（开盘前两分钟特殊策略）
-    #      与阶段6（预挂单/确认/激活时序）共用 ----
+    # ---- 从 TWS 返回的开盘时间推导 open_dt（美东 aware），供阶段5.5 与阶段6（预挂单/确认/激活时序）共用 ----
     open_dt = None
     if open_time:
         try:
@@ -215,14 +213,11 @@ async def main():
 
     engine = get_db_engine(DB_URL)
 
-    # 获取当前美东日期
     now_est = get_current_time_est()
     current_date = now_est.strftime('%Y-%m-%d')
 
-    # 4.1 清理过期的锁定股票
     cleanup_locked_stocks(engine, current_date)
 
-    # 4.2 获取上一交易日
     prev_date = get_previous_trade_date(engine, current_date)
     if not prev_date:
         logger.error("❌ 无法获取上一交易日，程序终止")
@@ -230,14 +225,12 @@ async def main():
         ib2.disconnect()
         return
 
-    # 4.3 检查数据可用性
     if not check_data_availability(engine, prev_date):
         logger.error(f"❌ 上一交易日({prev_date})无数据，程序终止")
         ib1.disconnect()
         ib2.disconnect()
         return
 
-    # 4.4 获取锁定股票列表
     locked_codes = get_locked_stocks(engine)
 
     # ============================================================
@@ -247,7 +240,6 @@ async def main():
     logger.info("🔍 阶段5: 股票筛选")
     logger.info("=" * 50)
 
-    # 5.1 获取上一交易日数据
     df_data = fetch_stock_data(engine, prev_date)
     if df_data.empty:
         logger.error("❌ 获取股票数据失败，程序终止")
@@ -255,7 +247,6 @@ async def main():
         ib2.disconnect()
         return
 
-    # 5.2 执行筛选
     selected_stocks = await select_stocks(
         ib1, df_data, locked_codes,
         prev_date, SELECTION_COUNT
@@ -267,7 +258,6 @@ async def main():
         ib2.disconnect()
         return
 
-    # 5.3 写入选股结果
     write_selected_stocks(selected_stocks, selected_stocks_path)
 
     # ============================================================
@@ -280,10 +270,9 @@ async def main():
     # 策略 = 决策者（输入 bar + 持仓，输出信号，不碰 IB/CSV/全局变量）
     # Runner = 翻译官（拉持仓、调策略、执行信号、回传结果）
     # CloseManager = 执行者（下单、重试、CSV 回写、强制平仓）
-    # 【停用】OpenWindowStrategy（开盘前两分钟特殊策略）：自本次修改起暂停启用，
-    # 开盘后至收市前强制平仓之间仅由 DynamicTPStrategy（分段动态止盈）单独接管。
-    # 待 OpenWindowStrategy 更新完成后再恢复包装：
-    #   strategy = OpenWindowStrategy(DynamicTPStrategy(), open_time=open_dt)
+    # 【停用】OpenWindowStrategy（开盘前两分钟特殊策略）当前未启用，
+    # 仅由 DynamicTPStrategy（分段动态止盈）接管。恢复包装方式：
+    #   strategy = OpenWindowStrategy(DynamicTPStrategy(), open_time=open_dt) [待确认]
     strategy = DynamicTPStrategy()
     # trade_store：事件流账本（account1/account2/{symbol}.csv + sell.csv/buy.csv 汇总）；
     # None 时 CloseManager 自动退化为旧 CSV 回写路径（兜底）
@@ -311,15 +300,15 @@ async def main():
     # ---- 关键时点（不硬编码 09:29 / 09:30:20；open_dt 已在阶段3后推导）----
     # 预报送 = 开盘-60s（盘前空闲窗口，TWS 置 PreSubmitted 排队）
     # 确认定仓 = max(开盘+45s, 提交+45s)（程序晚启动时按提交时间顺延；全部订单
-    #           到终态可提前；不足10只时由 6.4 补位兜底）
+    #           到终态可提前；不足10只时由 6.4 补位兜底） [待确认]
     # 策略激活 = 开盘+60s（第一根 1 分钟 bar 的收盘边界）
 
     # ---- 6.1 在 开盘-60s 预报送卖空订单（开盘钟声自动送入交易所撮合）----
     if open_dt:
         pre_submit_dt = open_dt - datetime.timedelta(seconds=60)
         logger.info(f"⏳ 等待至 {pre_submit_dt.strftime('%H:%M:%S')} (开盘-60s) 美东时间预挂单...")
-        # 【2026-10-09 修复】旧版用的 wait_until_time(time.sleep 阻塞)会卡死
-        # 事件循环，ib_async 的回价/状态全收不到；改用异步等待（asyncio.sleep）。
+        # 必须用异步等待（asyncio.sleep）：阻塞 sleep 会卡死事件循环，
+        # ib_async 的回价/状态全收不到。
         await wait_until_est(pre_submit_dt)
     else:
         logger.info("⚠️ 无有效开盘时间，立即执行预报送（兜底路径）")
@@ -332,16 +321,15 @@ async def main():
         ib1.disconnect()
         ib2.disconnect()
         return
-    submit_done_dt = get_current_time_est()  # 全部提交完成的时刻
+    submit_done_dt = get_current_time_est()
 
-    # ---- 6.2 在 max(开盘+45s, 提交+45s) 确认空头持仓并冻结 ----
-    # 【2026-10-09 修复】
-    # 1) 窗口 20s→45s（CONFIRM_WINDOW_SECONDS 可配）：盘前排队单（尤其无券可借/
-    #    延迟开盘/ Paper 撮合慢）在开盘后 ~1 分钟内才成交，20s 会把慢单误撤；
-    #    开盘后新下的市价单反而约 3 秒就成交——慢的就是盘前排队的单。
-    # 2) 等待改异步（wait_until_est）：阻塞 sleep 曾卡死事件循环一分钟，确认时
-    #    看到的是陈旧订单状态（对已 Filled 的单也发撤单）；
-    # 3) 全部订单提前进入终态则立即进入确认，不空等到 45s。
+    # ---- 6.2 在 max(开盘+45s, 提交+45s) 确认空头持仓并冻结 ---- [待确认]
+    # 1) 窗口 45s（CONFIRM_WINDOW_SECONDS 可配）：盘前排队单（无券可借/延迟开盘/
+    #    Paper 撮合慢）在开盘后 ~1 分钟内才成交，20s 会把慢单误撤；
+    #    开盘后市价单约 3 秒成交。 [待确认]
+    # 2) 等待必须异步（wait_until_est）：阻塞 sleep 会卡死事件循环，
+    #    确认时看到陈旧订单状态（对已 Filled 的单也发撤单）。
+    # 3) 全部订单提前进入终态则立即进入确认，不空等到 45s。 [待确认]
     if open_dt:
         confirm_dt = max(open_dt + datetime.timedelta(seconds=CONFIRM_WINDOW_SECONDS),
                          submit_done_dt + datetime.timedelta(seconds=CONFIRM_WINDOW_SECONDS))
@@ -374,10 +362,8 @@ async def main():
         ib2.disconnect()
         return
 
-    # ---- 6.4 (2026-10-09 新增) 补位：确认不足 TARGET_HEDGED_COUNT 时，取下一批候选补齐 ----
-    # 10/9 根因：15 只盘前空单只有 5 只在确认点前成交，程序把剩下的 85 只候选整个
-    # 闲置（TARGET_HEDGED_COUNT=10 未被引用，"没有补位逻辑"）。
-    # 现在：补位池 = selected_stocks 剔除（首轮已提交 ∪ 已确认）；
+    # ---- 6.4 补位：确认不足 TARGET_HEDGED_COUNT 时，取下一批候选补齐 ----
+    # 补位池 = selected_stocks 剔除（首轮已提交 ∪ 已确认）；
     # 补位流程 = 短卖资格预检 + 提交 → 等全部终态 → 撤残单(whyHeld 落日志)
     #           → 双快照确认 → 写账本/登记策略（取前 extra_needed 只防补过头）。
     # 新增确认合入 confirmed_stocks 后，阶段7收敛循环会自动按实际持仓在账户2补买对冲。
@@ -431,12 +417,10 @@ async def main():
             )
 
     # ============================================================
-    # 【2026-09-28】断线自动重连（代码审查发现：旧版断线后只写日志、无人重连，
-    # connectedEvent 的恢复逻辑永远不会触发；程序还在跑但下不了单/取不到数/强平失败）
-    # 现在：断线 → 同一 clientId 递进间隔重连；
-    #       重连成功后 → 同步持仓与在途订单（绝不自动撤在途单）→
-    #       行情重订阅（realtime connectedEvent 钩子，ib1 数据流属主）→
-    #       策略/盯盘自动恢复（bar 驱动，状态在内存未丢失）。
+    # 断线自动重连：断线 → 同一 clientId 递进间隔重连；
+    #   重连成功后 → 同步持仓与在途订单（绝不自动撤在途单）→
+    #   行情重订阅（realtime connectedEvent 钩子，ib1 数据流属主）→
+    #   策略/盯盘自动恢复（bar 驱动，状态在内存未丢失）。
     # 生命周期：此处之后无提前退出路径；清理段先 stop() 再 disconnect()（防僵尸重连）。
     # ============================================================
     async def _post_ib_reconnect(name: str, ib) -> None:
@@ -455,12 +439,11 @@ async def main():
 
     # ============================================================
     # 阶段7: 建仓收敛循环（R1）∥ 1分钟数据订阅（双通道保持）
-    # 取代旧"通道1 买入补平(逐只3×5s核验) + 阶段7.5 三轮调平"：
     #   ≤5轮 / 总预算90s，每轮: 权威双快照 → 缺口/超额 → 并行发单 →
     #   逐单等待(20s上限)+filled优先终态判定 → 一次批量快照核验 →
     #   【同轮超平】实际>目标 → 当轮立即卖出超额 → 未收敛隔5s再来。
     # 收尾（循环内完成）: 终态快照 → P0 差额幂等补记 → 延迟标的补订阅/
-    # 入场登记（R10 吸收旧阶段7.6）→ 终态确认（不一致 CRITICAL）。
+    # 入场登记 → 终态确认（不一致 CRITICAL）。
     # ============================================================
     logger.info("\n" + "=" * 50)
     logger.info("🚀 阶段7: 建仓收敛循环 (缺口补买 ∥ 1分钟数据订阅 同时发起) + 同轮超平兜底")
@@ -468,14 +451,13 @@ async def main():
 
     recorder = RealtimeDataRecorder(ib1, minute_dir, runner)
 
-    # 流心跳看门狗（2026-09-15 事故修复）
     # TWS↔IBKR 断连会杀死全部 1 分钟 keepUpToDate 流且恢复后不会自动重建；
     # 看门狗在 5 分钟无 bar 事件时自动诊断（API 连接 + 全量重订阅），
     # 回放数据只补写 CSV、不重放入策略。策略停用后（强制平仓窗口）自动静默。
     recorder.start_feed_watchdog(is_quiet=lambda: not runner.active)
     logger.info("🫀 数据流心跳看门狗已启动（断流后自动巡检修复策略已就绪）")
 
-    # 【方案B】策略激活前移到收敛循环之前（生效时点 = 第一根bar边界 开盘+60s）。
+    # 策略在收敛循环之前激活（生效时点 = 第一根bar边界 开盘+60s）。
     # 收敛循环只对本轮在调的标的做"标的级暂停"（R5），其余标的 bar 照常评估执行；
     # 被暂停标的的信号排队、轮末重放。循环若拖过 bar 边界，runner 自动顺延为立即生效。
     if open_dt:
@@ -518,17 +500,11 @@ async def main():
     logger.info("📡 阶段8: 账实审计 (三向核对：账本双边一致 / 账本↔TWS 双向吻合)")
     logger.info("=" * 50)
 
-    # ==================== 关键修复：基于TWS实际持仓判断 ====================
-    # 不依赖确认列表，而是检查TWS实际持仓
-    # 使用权威快照（reqPositionsAsync 返回值），修复
-    # "请求 + 固定sleep + 读长寿命缓存"的竞态（幽灵条目/半批读取会漏算对冲名单）
-    #
-    # 【2026-09-22 硬化】旧代码用宽松版 get_positions：请求一失败就返回 {}
-    # → "实际对冲=0" → 落入"TWS中无实际对冲持仓"分支断开退出，
-    # 当天全部对冲仓位无人盯盘、不强制平仓、留到隔夜。
-    # 现在：严格版 + 重试，且逐账户独立取——
-    #   成功（含成功空字典 = TWS 明确确认无持仓，是事实）→ 数据可信；
-    #   连续失败 → 记 pos_ok=False，"无法确认空"，绝不能当作"无持仓"。
+    # ==================== 基于TWS实际持仓判断（不依赖确认列表） ====================
+    # 用权威快照（reqPositionsAsync 返回值），避免"请求 + 固定sleep + 读长寿命缓存"
+    # 的竞态（幽灵条目/半批读取会漏算对冲名单）。
+    # 严格版 + 重试，逐账户独立取：成功（含空字典 = TWS 明确确认无持仓，是事实）→ 数据可信；
+    # 连续失败 → 记 pos_ok=False（"无法确认空"，绝不能当作"无持仓"）。
     await asyncio.sleep(2)  # 等待TWS完成收敛循环末批订单的持仓更新
     pos1_all, pos2_all = {}, {}
     pos_ok = True
@@ -552,14 +528,12 @@ async def main():
     # 找出两个账户都有持仓的股票（即实际成功对冲的）
     actual_hedged_symbols = set(pos1_all.keys()) & set(pos2_all.keys())
 
-    # 构建实际对冲股票列表（用于订阅1分钟数据）
     actual_hedged_stocks = []
     stock_info_map = {s.code: s for s in selected_stocks}
     for sym in actual_hedged_symbols:
         if sym in stock_info_map:
             actual_hedged_stocks.append(stock_info_map[sym])
         else:
-            # 如果不在选股列表中，创建一个基本的StockInfo
             actual_hedged_stocks.append(StockInfo(
                 code=sym, exchange='', industry='',
                 open=0, high=0, low=0, close=0,
@@ -573,8 +547,8 @@ async def main():
     )
 
     # ==================== 对账审计：账本开仓记录 vs 实际对冲名单（双向） ====================
-    # 修复 9.8 PL 事故根因：旧版只用"两侧并集 - 实际对冲名单"的子集检查，
-    # "单边缺行"会被并集掩盖 → 假通过。三向核对：单边缺失 / 账本有而TWS无 / TWS有而账本两边都无。
+    # 不能只用"两侧并集 - 实际对冲名单"做子集检查："单边缺行"会被并集掩盖 → 假通过。
+    # 三向核对：单边缺失 / 账本有而TWS无 / TWS有而账本两边都无。
     # （事件流账本下：开仓记录 = account1/account2 明细中存在未平完批次 remaining>0 的股票）
     try:
         sell_open = trade_store.open_codes('account1')
@@ -611,14 +585,14 @@ async def main():
         logger.warning(f"⚠️ 开仓对账检查失败: {e}")
 
     # ==================== 对账审计(量化)：逐账户、逐只 账上未平股数 vs 实际持仓股数 ====================
-    # 【2026-09-28 审查修复】上面的"开仓对账"只做代码集合比对（两边都有该标的即过），
-    # 从不比数量 → "账本多记 / 少记"都能通过：ensure_cover 只补不减
+    # 上面的"开仓对账"只做代码集合比对（两边都有该标的即过），从不比数量
+    # → "账本多记 / 少记"都能通过：ensure_cover 只补不减
     # (gap = target − 已覆盖，取 max(0,·) )，多记的批次永远发现不了。
-    # 现逐账户、逐只比较"账上未平股数"(该账户所有未平批次 remaining 之和) 与
+    # 逐账户、逐只比较"账上未平股数"(该账户所有未平批次 remaining 之和) 与
     # "TWS实际持仓股数"(该账户该标的 |position|)，两者必须一致：
     #   账本 > 实持仓 → 多记（ensure_cover 只补不减，需人工核实并扣减该账户批次）;
     #   账本 < 实持仓 → 少记/漏记（延迟落账未补满等，需人工核实补记）。
-    # 注意：某账户快照取数失败（pos_ok=False）时该侧 TWS 数据不可信 → 跳过该账户量化核对。
+    # 某账户快照取数失败（pos_ok=False）时该侧 TWS 数据不可信 → 跳过该账户量化核对。
     if _snap_ok_accounts:
         try:
             def _ledger_open_shares(acct: str, code: str) -> int:
@@ -673,11 +647,10 @@ async def main():
         except Exception as e:
             logger.warning(f"⚠️ 阶段8账实核对(量化)检查失败: {e}")
 
-    # ==================== 延迟成交标的补齐（R10：并入收敛循环收尾，一处完成） ====================
-    # 历史日志证据（2026-09-10/09-11、2026-09-21 INFQ/MSTR）：多数标的的卖空实际是在
-    # "确认时点之后"才落账的。旧流程在这里显式补齐（补订阅/on_entry/差额补记）；
-    # 现已并入收敛循环收尾（position._finalize_convergence：终态快照 → P0 差额幂等补记
-    # → 补订阅 → 入场登记 → 终态确认），此处只保留"账 vs 实"的只读审计。
+    # ==================== 延迟成交标的（确认时点后才落账） ====================
+    # 补齐（补订阅/入场登记/差额补记）已并入收敛循环收尾
+    # （position._finalize_convergence：终态快照 → P0 差额幂等补记 → 补订阅 →
+    # 入场登记 → 终态确认），此处只保留"账 vs 实"的只读审计。
     late_symbols = sorted(sym for sym in actual_hedged_symbols if sym not in confirmed_codes)
     if late_symbols:
         logger.info(
@@ -685,9 +658,9 @@ async def main():
             f"补订阅/入场登记/差额补记已由阶段7收敛收尾统一完成"
         )
 
-    # ==================== 盯盘 + 强平门槛（2026-09-22 硬化） ====================
-    # 旧缺陷：actual_hedged_stocks 为空 → "跳过数据订阅和平仓管理" → 断开退出。
-    # TWS 一次抖动（快照取数失败被误读为空）即可让当天全部仓位无强平留到隔夜。
+    # ==================== 盯盘 + 强平门槛 ====================
+    # 快照取数失败若被误读为空，TWS 一次抖动即可让当天全部仓位无强平留到隔夜；
+    # 门槛判定见 _decide_exit_mode（失败 ≠ 空）。
     exit_mode = _decide_exit_mode(pos_ok, pos1_all, pos2_all)
 
     if exit_mode == 'safe_exit':
@@ -707,8 +680,6 @@ async def main():
                 f"🚨 检测到单边持仓（账户1={len(pos1_all)}只 / 账户2={len(pos2_all)}只，对冲不对称）—— "
                 f"照常盯盘 + 收市前强制平仓"
             )
-        # （策略激活已前移到阶段7.5之前；生效时点 = 第一根bar边界 开盘+60s，
-        #  若调平拖过边界则 runner 已自动顺延为立即生效）
         logger.info(
             f"\n✅ 所有阶段完成！\n"
             f"  实际对冲: {len(actual_hedged_stocks)} 只\n"
@@ -718,12 +689,10 @@ async def main():
             f"  收市前10分钟（约15:50）将自动触发强制平仓，收盘后停止重试转人工。"
         )
 
-        # 计算强制平仓时间（【2026-09-28 强平提速】收市前10分钟 = 15:50 开始）
-        # 更早进场，把多轮清仓全部落在可成交窗口内，避免拖到收盘后空转；
-        # 与下方"收盘即停"（force_close_until_flat 的 close_deadline）配套。
-        # 【2026-09-27 修复】解析失败不再留空（旧逻辑 → force_close_dt=None →
-        # 主循环永不到强平点、程序一直跑到深夜）：统一走 derive_close_deadlines
-        # 的默认 15:30 兜底，force_close_dt 永远存在。
+        # 计算强制平仓时间：收市前10分钟（= 15:50）开始，更早进场把多轮清仓落在
+        # 可成交窗口内，避免拖到收盘后空转；与下方"收盘即停"（force_close_until_flat
+        # 的 close_deadline）配套。解析失败统一走 derive_close_deadlines 的默认 15:30 兜底，
+        # force_close_dt 永远存在。
         close_dt, force_close_dt = derive_close_deadlines(close_time)
 
         # 持续运行循环
@@ -732,17 +701,15 @@ async def main():
                 now_est = get_current_time_est()
                 if force_close_dt and now_est >= force_close_dt:
                     logger.info("⏰ 到达收市前10分钟，触发强制平仓...")
-                    # 【新增】先让运行时策略让路，防止并发对同一标的重复下单
+                    # 先让运行时策略让路，防止并发对同一标的重复下单
                     runner.stop()
                     # 强制平仓窗口不再需要行情驱动，停止流看门狗巡检（is_quiet 也会静默）
                     recorder.stop_feed_watchdog()
 
-                    # 【2026-09-28 强平提速/收盘即停】
                     # - 收盘前：force_close_until_flat 内部逐轮收敛（每轮清两账户全部未平，
                     #   快照失败按"未知"续试）；强平模式每笔等待 60s、轮间 30s。
                     # - 到达 close_deadline（收盘）立即停止，不再重试——普通市价单收盘后
-                    #   无法再成交，继续重试只会空转（此前外层固定 45 分钟重试窗，
-                    #   收盘后约 40 分钟全是空转，残留仓留到隔夜）。
+                    #   无法再成交，继续重试只会空转。
                     # - 收盘后仍有残留（停牌/流动性差）→ 只告警、转人工。
                     close_deadline_local = None
                     try:
@@ -770,7 +737,6 @@ async def main():
         except (KeyboardInterrupt, asyncio.CancelledError):
             logger.info("🛑 收到终止信号")
 
-        # 退出前 CSV 补写
         logger.info("\n📋 执行退出前 CSV 补写...")
         await close_manager.reconcile_csv_with_fills()
 
@@ -778,7 +744,7 @@ async def main():
     # 清理
     # ============================================================
     logger.info("\n🔌 程序结束，断开连接...")
-    # 【2026-09-28】必须先停止重连器再断开 —— 否则 disconnect() 触发的断线状态
+    # 必须先停止重连器再断开 —— 否则 disconnect() 触发的断线状态
     # 会让重连器在程序退出后"僵尸重连"（同一 clientId 二次拨号）
     try:
         reconn1.stop()
@@ -795,11 +761,10 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        # 【2026-09-28】去掉 util.patchAsyncio()（nest_asyncio，已停止维护）。
-        # 现在所有"请求/响应"型 IB 调用都走 *Async 版（qualifyContractsAsync /
-        # reqTickersAsync / reqHistoricalDataAsync / reqPositionsAsync 等），不再在
-        # 运行中的循环里靠 nest_asyncio 套 run_until_complete；下单/撤单(placeOrder/
-        # cancelOrder)是异步套件的直接发送（fire-and-forget），无需嵌套循环。
+        # 所有"请求/响应"型 IB 调用都用 *Async 版（qualifyContractsAsync /
+        # reqTickersAsync / reqHistoricalDataAsync / reqPositionsAsync 等），
+        # 不在运行中的事件循环里靠 nest_asyncio 套 run_until_complete；
+        # 下单/撤单(placeOrder/cancelOrder)是异步套件的直接发送（fire-and-forget）。
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\n⚠️ 用户中断程序")

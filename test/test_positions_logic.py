@@ -221,9 +221,9 @@ async def main():
     if not ok:
         failures.append('P6')
 
-    # ---------- P7: 两账户对称但 CSV 单边缺开仓行（9.8 PL 事故）→ 终态补写 ----------
-    # 旧代码：对称 → 无调平单 → 补写钩子（挂在调平单成交后）永不执行 → buy.csv 永久缺 PL。
-    # 新代码：终态快照逐边核对 CSV，缺行即按该账户 avgCost 补写。
+    # ---------- P7: 两账户对称但 CSV 单边缺开仓行 → 终态补写 ----------
+    # 对称 → 无调平单 → 补写钩子（挂在调平单成交后）永不执行 → buy.csv 永久缺行。
+    # 终态快照逐边核对 CSV，缺行即按该账户 avgCost 补写。
     import tempfile
     import pandas as pd
     from constants import TRADE_RECORD_COLUMNS
@@ -285,7 +285,7 @@ async def main():
     if not ok:
         failures.append('H2')
 
-    # ---------- H3: 幽灵缓存有、快照无 → 判负（旧代码会判正） ----------
+    # ---------- H3: 幽灵缓存有、快照无 → 判负 ----------
     ib = ScriptedIB([[]], ghost={'D2': [FakePos('X', +100, 1, 'D2')]})
     r = await H.verify_buy_position(ib, 'X', 100)
     ok = not r['exists']

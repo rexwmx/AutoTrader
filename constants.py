@@ -31,9 +31,8 @@ FUND_PER_STOCK = 1000
 BATCH_SIZE = 10
 ORDER_TIMEOUT = 25
 
-# 【2026-10-09 修复】空头确认点截止：开盘/提交后最多等这么久让挂单成交
-# （全部订单提前进入终态则立即进入确认；10/9 测试：盘前排队单最长 ~1 分钟才成交，
-#  旧值 20s 太短导致 10/15 只被误撤）
+# 空头确认点截止：开盘/提交后最多等这么久让挂单成交
+# （全部订单提前进入终态则立即进入确认；盘前排队单最长 ~1 分钟才成交）
 CONFIRM_WINDOW_SECONDS = 30
 
 # IBKR SHORTABLE 行情 tick id（reqMktData genericTickTypes）——查"能否借券做空"
@@ -54,7 +53,6 @@ TRADE_RECORD_COLUMNS = [
     'gross_profit', 'profit'
 ]
 
-# 增加了建仓后极值及百分比字段
 REALTIME_COLUMNS = [
     'time', 'open', 'close', 'high', 'low', 'turnover', 'volume',
     'day_max', 'day_min', 'day_change_pct', 'day_change_pct_max', 'day_change_pct_min',

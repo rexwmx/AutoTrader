@@ -250,9 +250,9 @@ def main():
     s11.append_open('account2', 'KKK', price=5.0, volume=10, strategy='hedge', reason='a')
     s11.append_close('account1', 'KKK', close_action='buy', volume=10, price=6.0,
                      strategy='dynamic_tp', reason='全平')
-    ok11 = (s11.open_codes('account1') == set()          # 已全平 → 不在未平集合
-            and s11.open_codes('account2') == {'KKK'}    # 未平 → 在集合
-            and s11.has_open_events('account1', 'KKK')   # 有开仓事件
+    ok11 = (s11.open_codes('account1') == set()
+            and s11.open_codes('account2') == {'KKK'}
+            and s11.has_open_events('account1', 'KKK')
             and s11.has_open_events('account2', 'KKK')
             and not s11.has_open_events('account1', 'ZZZ')
             and s11.get_open_lots('account2', 'KKK')[0]['remaining'] == 10)

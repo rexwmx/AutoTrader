@@ -44,21 +44,17 @@ def filter_basic_criteria(df: pd.DataFrame,
     initial_count = len(df)
     logger.info(f"开始基础筛选，初始数量: {initial_count}")
 
-    # 1) 市值筛选
     if 'market_cap' in df.columns:
         before = len(df)
         df = df[df['market_cap'] >= MIN_MARKET_CAP].copy()
         logger.info(f"  市值>={MIN_MARKET_CAP / 1e6}M: {before} → {len(df)}")
 
-    # 2) 价格范围筛选
     if 'close' in df.columns:
         before = len(df)
         df = df[(df['close'] >= MIN_PRICE) & (df['close'] <= MAX_PRICE)].copy()
         logger.info(f"  价格{MIN_PRICE}-{MAX_PRICE}: {before} → {len(df)}")
 
-    # 3) 换手率筛选
     if 'float_cap' in df.columns:
-        # 计算换手率
         df['turnover_pct'] = np.where(
             df['float_cap'] > 0,
             df['volume']*df['close'] / df['float_cap'] * 100,
@@ -69,7 +65,6 @@ def filter_basic_criteria(df: pd.DataFrame,
         df = df[df['turnover_pct'] >= MIN_TURNOVER_PCT].copy()
         logger.info(f"  换手率>={MIN_TURNOVER_PCT}%: {before} → {len(df)}")
 
-    # 4) 排除锁定股票
     if locked_codes:
         before = len(df)
         df = df[~df['code'].isin(locked_codes)].copy()
@@ -105,12 +100,10 @@ def calculate_volatility(df: pd.DataFrame) -> pd.DataFrame:
         0.0
     )
 
-    # 按Y降序排序
     df = df.sort_values('Y', ascending=False).reset_index(drop=True)
 
     before_count = len(df)
 
-    # ==================== 过滤 Y <= 6% 的股票 ====================
     df = df[df['Y'] > 6.0].reset_index(drop=True)
 
     logger.info(
@@ -155,7 +148,7 @@ async def verify_stock_qualification(ib: IB, symbol: str) -> dict:
         industry = d.industry or ''
         long_name = (d.longName or '').upper()
 
-        # # 1. 交易所过滤
+        # # 1. 交易所过滤 [待确认]
         # if primary_exch not in ALLOWED_EXCHANGES:
         #     logger.debug(f"  ❌ {symbol}: 交易所不符 {primary_exch}")
         #     return None
@@ -165,7 +158,7 @@ async def verify_stock_qualification(ib: IB, symbol: str) -> dict:
             logger.debug(f"  ❌ {symbol}: 无行业分类")
             return None
 
-        # if any(kw in industry for kw in ETF_INDUSTRIES):
+        # if any(kw in industry for kw in ETF_INDUSTRIES): [待确认]
         #     logger.debug(f"  ❌ {symbol}: ETF/基金")
         #     return None
         #
@@ -174,7 +167,7 @@ async def verify_stock_qualification(ib: IB, symbol: str) -> dict:
         #     logger.debug(f"  ❌ {symbol}: 杠杆产品")
         #     return None
 
-        # 4. 新股检查（历史数据天数）
+        # 4. 新股检查（历史数据天数） [待确认]
         bars = None
         try:
             bars = await ib.reqHistoricalDataAsync(
@@ -185,7 +178,7 @@ async def verify_stock_qualification(ib: IB, symbol: str) -> dict:
                 whatToShow='TRADES',
                 useRTH=True
             )
-        #     if len(bars) < MIN_LISTING_DAYS:
+        #     if len(bars) < MIN_LISTING_DAYS: [待确认]
         #         logger.debug(
         #             f"  ❌ {symbol}: 新股 (历史{len(bars)}天 < {MIN_LISTING_DAYS}天)"
         #         )
@@ -231,17 +224,14 @@ async def select_stocks(
     logger.info(f"{'=' * 50}")
     logger.info(f"开始股票筛选 | 目标数量: {target_count}")
 
-    # 第一步：基础筛选
     df_filtered = filter_basic_criteria(df_data, locked_codes)
 
     if df_filtered.empty:
         logger.error("❌ 基础筛选后无股票")
         return []
 
-    # 第二步：计算波动幅度并排序
     df_filtered = calculate_volatility(df_filtered)
 
-    # 第三步：逐个验证资质
     # 取较多的候选进行验证（因为部分会被淘汰）
     candidate_count = min(target_count * 3, len(df_filtered))
     candidates = df_filtered.head(candidate_count).to_dict('records')
@@ -261,7 +251,6 @@ async def select_stocks(
         verified = await verify_stock_qualification(ib, symbol)
 
         if verified:
-            # 处理可能的NaN值
             open_price = float(row.get('open', 0)) if pd.notna(row.get('open')) else 0
             high_price = float(row.get('high', 0)) if pd.notna(row.get('high')) else 0
             low_price = float(row.get('low', 0)) if pd.notna(row.get('low')) else 0

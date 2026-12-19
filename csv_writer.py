@@ -100,7 +100,7 @@ def append_trade_record(record: TradeRecord, filepath: Path) -> bool:
             'vol': record.vol,
             'total_cost': record.total_cost,
             'fund_used': record.fund_used,
-            # 新增的平仓字段（建仓时默认为空字符串）
+            # 平仓字段（建仓时默认为空字符串）
             'close_datetime': record.close_datetime,
             'close_price': record.close_price,
             'close_vol': record.close_vol,
@@ -168,7 +168,7 @@ def update_close_data_in_csv(filepath: Path, code: str, open_action: str, close_
             # FIFO：平仓数据回写到最早的未平仓开仓记录（同一标的多次开仓时按开仓先后覆盖）
             idx = df[mask].index[0]
 
-            # 数量核对提示：平仓数量 ≠ 开仓记录数量（开仓阶段可能部分成交/记录不准），人工核对
+            # 数量核对：平仓数量 ≠ 开仓记录数量时告警（开仓阶段可能部分成交/记录不准）
             try:
                 _row_vol = int(float(df.loc[idx, 'vol']))
                 _close_vol = int(float(close_data.get('close_vol', 0)))

@@ -19,11 +19,9 @@ import datetime
 
 
 # ==================== 持仓快照（决策用权威数据源） ====================
-# 背景：ib_async 2.x 中 ib.positions() 是"长寿命事件缓存"：
-#   - 已平掉的持仓，若 TWS 未显式推送 0 则不会清理 --> 残留幽灵条目；
-#   - 同一 IB 实例连续两次 reqPositionsAsync 会互相覆盖 future --> 先等待的任务挂死。
-# 因此一切用于决策的持仓，统一使用 reqPositionsAsync 的返回列表
-# （TWS 发 END_OF_POSITIONS 时的完整集合），并按实例锁串行化请求。
+# ib_async 2.x 的 ib.positions() 是长寿命事件缓存：已平仓位若 TWS 未推送 0 会残留幽灵条目；
+# 同一 IB 实例并发调用 reqPositionsAsync 会互相覆盖 future，导致先等待的任务挂死。
+# 因此决策统一使用 reqPositionsAsync 的完整返回列表（END_OF_POSITIONS 时的全集），并按实例锁串行化。
 _POS_LOCKS: Dict[int, asyncio.Lock] = {}
 
 
@@ -58,10 +56,8 @@ async def get_positions(ib: IB, account: str = "") -> Dict[str, dict]:
         for p in (latest or []):
             if account and getattr(p, 'account', '') != account:
                 continue
-            # 【只保留股票】账户里若有同名期权/期货等非股票持仓（secType != 'STK'），
-            # 绝不能混入快照：本程序只交易股票，按 symbol 建键时同名非股票持仓会
-            # 覆盖/顶掉真实股票持仓（dict 同键后者覆盖前者），导致调平/强平/策略
-            # 全部按"错误的股票持仓"动作（含对期权持仓发股票平仓单）。
+            # 只保留股票：同名期权/期货等非股票持仓（secType != 'STK'）会按 symbol
+            # 顶掉真实股票持仓，导致调平/强平/策略按错误持仓动作，必须剔除
             sec_type = getattr(getattr(p, 'contract', None), 'secType', None) or 'STK'
             if sec_type != 'STK':
                 logger.debug(
@@ -101,9 +97,7 @@ async def get_positions_strict(ib: IB, account: str = "") -> Dict[str, dict]:
     for p in (latest or []):
         if account and getattr(p, 'account', '') != account:
             continue
-        # 【只保留股票】与 get_positions 同口径：同名期权/期货等非股票持仓
-        # （secType != 'STK'）不得混入决策快照，否则会顶掉/伪装成股票持仓，
-        # 触发对股票合约的错误调平/强平（详见 get_positions 注释）。
+        # 只保留股票（与 get_positions 同口径）：非股票持仓不得混入决策快照
         sec_type = getattr(getattr(p, 'contract', None), 'secType', None) or 'STK'
         if sec_type != 'STK':
             get_logger().debug(
@@ -198,18 +192,16 @@ async def verify_position_after_order(ib: IB, account: str, symbol: str,
     return {'exists': False, 'volume': 0, 'avg_cost': 0.0}
 
 
-# ==================== R1 建仓收敛循环参数（取代 旧"阶段7 双通道 + 阶段7.5 三轮调平"） ====================
-CONVERGE_MAX_ROUNDS = 5                  # 收敛循环最大轮数（≤5 轮）
-CONVERGE_TOTAL_BUDGET_SECONDS = 90.0     # 收敛总时间预算(秒)：下一轮开始前已超 → 收尾补记（快，但不是以账实一致为代价）
-CONVERGE_ROUND_SETTLE_SECONDS = 5        # 未收敛 → 隔 5s 回到取快照（计划 R1 第7步）
-CONVERGE_ORDER_TIMEOUT = 20              # 每笔调平单等待(秒)：Paper 语义下是安全边界不是成本（保持 20s，R7）
-                                        # （20s 未成交 → 撤单 + 权威快照核实；原30s且不撤单：残留单延迟成交
-                                        #   是 9/14 OKLO 84股搅动的直接推手）
-CONVERGE_VERIFY_GRACE_SECONDS = 5        # R4: 并行提交+终态判定后 grace 5s → 一次 reqPositionsAsync 按标的核验
-CONVERGE_VERIFY_RETRIES = 2              # R4: 未命中（成交未落账）再单只重试
-CONVERGE_VERIFY_RETRY_DELAY = 2.0        # R4: 重试间隔 2s（替代旧逐只 3×5s；复核延迟 5s→2s #5）
-CONVERGE_GIVEUP_AFTER = 3                # 同一标的缺口单连续 3 轮失败 → 该标的停止重试（收尾终态 CRITICAL + 幂等补记兜底）
-CANCEL_OBSERVE_SECONDS = 3               # R7: 接受"未成交"前保留 ≥3s 观察窗（今日 KEEL 通道1 的教训）
+# ==================== 建仓收敛循环参数 ====================
+CONVERGE_MAX_ROUNDS = 5                  # 收敛循环最大轮数
+CONVERGE_TOTAL_BUDGET_SECONDS = 90.0     # 总时间预算(秒)：超时不再开新轮，直接收尾补记（不以账实一致为代价）
+CONVERGE_ROUND_SETTLE_SECONDS = 5        # 轮间等待(秒)：未收敛则回到取快照
+CONVERGE_ORDER_TIMEOUT = 20              # 单笔调平单等待上限(秒)：超时即撤单并核对权威快照，防止残留挂单延迟成交
+CONVERGE_VERIFY_GRACE_SECONDS = 5        # 并行提交+终态判定后的落账等待(秒)
+CONVERGE_VERIFY_RETRIES = 2              # 未命中（成交未落账）时的重试次数
+CONVERGE_VERIFY_RETRY_DELAY = 2.0        # 重试间隔(秒)
+CONVERGE_GIVEUP_AFTER = 3                # 同一标的连续失败轮数达到该值 → 停止重试（收尾终态 CRITICAL + 幂等补记兜底）
+CANCEL_OBSERVE_SECONDS = 3               # 接受"未成交"前的观察窗(秒)：Paper 延迟成交可能在此期间到达
 # 兼容旧引用名
 RECONCILE_MAX_ROUNDS = CONVERGE_MAX_ROUNDS
 RECONCILE_ORDER_TIMEOUT = CONVERGE_ORDER_TIMEOUT
@@ -238,10 +230,9 @@ def backfill_missing_open_records(
     logger = get_logger()
 
     # ==================== 事件流路径（trade_store 可用） ====================
-    # P0 统一口径：判重必须是「实际持仓 − 账上未平批次」的数量差额，而非"是否曾有开仓事件"——
-    # 曾有 lot 但被超额平仓、账户里仍留着延迟成交持仓（2026-09-21 KEEL 型）→ 差额仍需补；
-    # 已入账覆盖实际 → 差额为 0，绝不新增 lot。所有补记（阶段8延迟补齐/终态补平/收敛收尾）
-    # 统一经由 TradeStore.ensure_cover，天然幂等、可重复调用。
+    # 判重口径：实际持仓 − 账上未平批次，而非"是否曾有开仓事件"；
+    # 已超额平仓但账户仍有延迟成交持仓 → 差额仍需补；账实已覆盖 → 差额 0，不新增 lot。
+    # 补记统一经 TradeStore.ensure_cover，差额幂等、可重复调用。
     if trade_store is not None:
         _booked = lambda account, sym: sum(int(l['remaining'])
                                            for l in trade_store.get_open_lots(account, sym))
@@ -276,7 +267,7 @@ def backfill_missing_open_records(
             _cover('account2', symbol, pos2)
         return
 
-    # ==================== 旧 CSV 兜底路径（trade_store 不可用） ====================
+    # ==================== CSV 兜底路径（trade_store 不可用） ====================
     def _open_row_codes(path: Path, action: str) -> set:
         if not path or not Path(path).exists():
             return set()
@@ -355,7 +346,7 @@ def _compute_adjustments(positions1: Dict[str, dict],
     """
     adjustments = []
 
-    # 检查1: 账户1的sell持仓是否有对应的账户2 buy持仓
+    # 账户1空头多于账户2多头 → 补买差额
     for symbol, pos1 in positions1.items():
         if pos1['position'] < 0:
             sell_vol = abs(pos1['position'])
@@ -374,7 +365,7 @@ def _compute_adjustments(positions1: Dict[str, dict],
                     'reason': f'账户1有{sell_vol}股sell，账户2仅{buy_vol}股buy，需补买{diff}股'
                 })
 
-    # 检查2: 账户2的buy持仓是否有对应的账户1 sell持仓
+    # 账户2多头多于账户1空头 → 卖出差额
     for symbol, pos2 in positions2.items():
         if pos2['position'] > 0:
             buy_vol = pos2['position']
@@ -396,7 +387,7 @@ def _compute_adjustments(positions1: Dict[str, dict],
     return adjustments
 
 
-# ==================== R1 收敛循环辅助函数 ====================
+# ==================== 收敛循环辅助函数 ====================
 
 def _filled_volume_now(trade) -> int:
     """当前时刻重读订单 filled（filled>0 > fills 列表 > status 的优先级，见 order.get_filled_volume）"""
@@ -432,7 +423,7 @@ async def _settle_trade(ib: IB, trade, timeout: int = CONVERGE_ORDER_TIMEOUT) ->
                 'price': get_fill_price(trade), 'reported': status}
 
     if status == 'Timeout':
-        # R7(MSTR)：超时撤单前先读一次原单 filled；>0 → 直接按成交，撤单动作可省
+        # 超时撤单前先读一次原单 filled；>0 → 直接按成交，撤单动作可省
         filled_now = _filled_volume_now(trade)
         if filled_now > 0:
             logger.info(f"🔄 {symbol}: 订单超时，但重读原单 filled={filled_now} → 按成交处理（撤单可省）")
@@ -440,7 +431,7 @@ async def _settle_trade(ib: IB, trade, timeout: int = CONVERGE_ORDER_TIMEOUT) ->
                     'price': get_fill_price(trade), 'reported': status}
         logger.info(f"🚫 {symbol}: 超时且无成交，撤销残留挂单...")
         await cancel_order(ib, trade)
-        # R7：接受"未成交"前的观察窗（Paper 延迟成交可能在此期间到达）
+        # 接受"未成交"前的观察窗（Paper 延迟成交可能在此期间到达）
         await asyncio.sleep(CANCEL_OBSERVE_SECONDS)
         filled_obs = _filled_volume_now(trade)
         if filled_obs > 0:
@@ -450,7 +441,7 @@ async def _settle_trade(ib: IB, trade, timeout: int = CONVERGE_ORDER_TIMEOUT) ->
         logger.info(f"🔍 {symbol}: 撤单 + {CANCEL_OBSERVE_SECONDS}s 观察窗后仍无成交 → 本轮记未成交")
         return {'result': 'not_filled', 'volume': 0, 'price': 0.0, 'reported': status}
 
-    # 'Cancelled' / 'Inactive' / 'ApiCancelled'：monitor 已含 10s 延迟确认且 filled=0
+    # 'Cancelled' / 'Inactive' / 'ApiCancelled'：monitor 已含 10s 延迟确认且 filled=0 [待确认]
     logger.info(f"🔍 {symbol}: 订单终态 {status}（无成交）→ 本轮记未成交（持仓真相由批量核验裁决）")
     return {'result': 'not_filled', 'volume': 0, 'price': 0.0, 'reported': status}
 
@@ -573,10 +564,9 @@ async def reconcile_positions(
     logger.info(f"开始建仓收敛循环 (最多{CONVERGE_MAX_ROUNDS}轮 / 总预算{CONVERGE_TOTAL_BUDGET_SECONDS:.0f}s)")
 
     t_start = time.monotonic()
-    failed: Dict[str, int] = {}        # symbol -> 连续失败轮数（≥3 停止重试该标的）
-    # symbol -> 「本轮已成交、持仓落账在途」时该标的账户2多头的**预期总量下限**（floor）。
-    # 下一轮缺口计算用 max(最新快照, 预期下限)：既防"filled 早于落账"的重复补买，
-    # 又不会与已落账部分重复计数（max 而非相加）。
+    failed: Dict[str, int] = {}        # symbol -> 连续失败轮数（达到阈值即停止重试该标的）
+    # symbol -> "本轮已成交、持仓落账在途"时账户2多头的预期总量下限(floor)。
+    # 下一轮缺口计算用 max(最新快照, 预期下限)：防 filled 早于落账时重复补买，又不与已落账部分重复计数。
     pending_total: Dict[str, int] = {}
     success_count = 0
     total_adjustments = 0
@@ -586,9 +576,7 @@ async def reconcile_positions(
         """缺口计算用的账户2有效多头：max(最新快照, 在途落账的预期下限)"""
         return max(_sym_long(snap2, symbol), int(pending_total.get(symbol, 0)))
 
-    # =================================================================
-    # 主循环
-    # =================================================================
+    # ==================== 主循环 ====================
     for round_no in range(1, CONVERGE_MAX_ROUNDS + 1):
         if round_no > 1 and (time.monotonic() - t_start) >= CONVERGE_TOTAL_BUDGET_SECONDS:
             logger.warning(f"⏱️ 收敛循环达到总时间预算 {CONVERGE_TOTAL_BUDGET_SECONDS:.0f}s — 退出循环进入收尾补记")
@@ -647,7 +635,7 @@ async def reconcile_positions(
             logger.info(f"🔧 调平: {a['symbol']} | {a['action']} {a['volume']}股 | {a['reason']}")
         total_adjustments += len(adjustments)
 
-        # ---------- R5: 标的级暂停（只把本轮实际在调的标加入集合） ----------
+        # ---------- 标的级暂停（只把本轮实际在调的标的加入集合） ----------
         round_symbols = {a['symbol'] for a in adjustments}
         if runner is not None:
             try:
@@ -676,7 +664,7 @@ async def reconcile_positions(
                 else:
                     live.append((a, r))
 
-            # ---------- 5. 逐单等待（保留 20s 上限）+ R7 终态判定（并行） ----------
+            # ---------- 5. 逐单等待（上限 20s）+ 终态判定（并行） ----------
             live_results = await asyncio.gather(
                 *(_settle_trade(a['ib'], t, CONVERGE_ORDER_TIMEOUT)
                   for a, t in live),
@@ -708,14 +696,14 @@ async def reconcile_positions(
                         )
                 round_states.append((a, t, settle))
 
-            # ---------- 6. 批量核验（一次快照核验全部标；未落账重试 2×2s） ----------
+            # ---------- 6. 批量核验（一次快照核验全部标；未落账重试） ----------
             touched = [a['symbol'] for a, t, s in round_states]
             expect_booking = {a['symbol']: st['volume']
                               for a, t, st in round_states
                               if st['result'] == 'filled' and a['action'] == 'buy'}
             verify = await _batch_verify(ib2, account2, touched, expect_booking)
 
-            # ---------- 账本写入（P0 差额幂等补记） ----------
+            # ---------- 账本写入（差额幂等补记） ----------
             for a, t, st in round_states:
                 if st['result'] != 'filled':
                     continue
@@ -727,7 +715,7 @@ async def reconcile_positions(
 
                 if trade_store is not None:
                     if a['action'] == 'buy':
-                        # 账户1 空头腿：差额幂等补记（KEEL 型"无账"根治）
+                        # 账户1 空头腿：差额幂等补记
                         _book_open_leg(trade_store, 'account1', symbol, short_target,
                                        (snap1.get(symbol) or {}).get('avgCost', 0.0),
                                        stock_info_map, '收敛补买: 开仓记录缺失补写')
@@ -755,7 +743,7 @@ async def reconcile_positions(
                         logger.info(f"📝 事件流(account2): 收敛卖出 {symbol} {fill_vol}股 @ ${fill_price:.2f}")
                     continue
 
-                # ---------- 旧 CSV 兜底路径（trade_store 不可用，保持旧语义） ----------
+                # ---------- CSV 兜底路径（trade_store 不可用） ----------
                 now_str = format_datetime(datetime.datetime.now())
                 exchange, industry = ('', '')
                 if stock_info_map and symbol in stock_info_map:
@@ -844,9 +832,9 @@ async def reconcile_positions(
                             f"❌ 同轮超平卖出失败: {symbol} {excess}股 (状态: {sell_settle['reported']})"
                         )
 
-            # ---------- pending 下限更新（R7 防双买）：本轮有成交的标的，其落账后的预期多头 ----------
-            # pending 是"预期总量下限"（floor），下一轮用 max(最新快照, pending) 计算缺口：
-            # 既防止"原单 filled 早于持仓落账"时重复补买，又不会与已落账部分重复计数。
+            # ---------- pending 下限更新（防双买）：本轮有成交标的的预期多头 ----------
+            # pending 是"预期总量下限"(floor)，下一轮缺口用 max(最新快照, pending) 计算：
+            # 防"原单 filled 早于持仓落账"重复补买，又不与已落账部分重复计数。
             for a in adjustments:
                 s = a['symbol']
                 buy_fill = sum(st['volume'] for aa, t, st in round_states
@@ -878,7 +866,7 @@ async def reconcile_positions(
                 break
 
         finally:
-            # ---------- R5: 解除本轮标的级暂停 + 轮末重放排队信号 ----------
+            # ---------- 解除本轮标的级暂停 + 轮末重放排队信号 ----------
             if runner is not None:
                 try:
                     runner.unpause_symbols(round_symbols)
@@ -893,7 +881,7 @@ async def reconcile_positions(
         await asyncio.sleep(CONVERGE_ROUND_SETTLE_SECONDS)
 
     # =================================================================
-    # 收尾（R10：补订阅 / 入场登记 / 差额补记 一次完成，均基于 P0 幂等逻辑）
+    # 收尾（补订阅 / 入场登记 / 差额补记，均基于幂等补记逻辑）
     # =================================================================
     return await _finalize_convergence(
         ib1, ib2, account1, account2,
@@ -929,12 +917,12 @@ async def _finalize_convergence(
         f1 = await get_positions(ib1, account1)
         f2 = await get_positions(ib2, account2)
 
-    # 2) P0：账实一致性差额幂等补记（阶段8延迟补齐 + 终态补平统一口径，重复调用不新增 lot）
+    # 2) 账实一致性差额幂等补记（重复调用不新增 lot）
     backfill_missing_open_records(
         f1, f2, sell_csv_path, buy_csv_path, stock_info_map, trade_store
     )
 
-    # 3) R10：确认点后延迟成交的标的 → 补订阅 + 入场登记（吸收旧 阶段7.6）
+    # 3) 确认点后延迟成交的标的 → 补订阅 + 入场登记
     if recorder is not None and confirmed_codes is not None and f1 and f2:
         actual_hedged = set(f1.keys()) & set(f2.keys())
         confirmed = set(confirmed_codes)
